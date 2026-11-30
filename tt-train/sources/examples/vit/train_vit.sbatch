@@ -6,9 +6,11 @@
 #SBATCH --gres=gpu:1
 #SBATCH -t 01:00:00
 #SBATCH -J vit
-# ViT on CIFAR-10 on JURECA eval-ttbh (Blackhole Galaxy). Submit from the repo root:
+# ViT on CIFAR-10 or ImageNet-1k on JURECA eval-ttbh (Blackhole Galaxy). Submit from the repo root:
 #   mkdir -p $TT_BASE/logs && sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/train_vit.sbatch
 # Smoke test:  ARGS="--max-steps 50 --eval-batches 2" sbatch -t 00:15:00 -o ... <this file>
+# ViT-S/16 on ImageNet (JPEG decoding needs CPUs, ~80 img/s per loader worker):
+#   ARGS="--dataset imagenet --model vit-s/16 --loader-workers 8" sbatch -c 8 -o ... <this file>
 # DDP on N chips (weak scaling: --batch-size stays per chip, global batch = N x it):
 #   NDEV=4 sbatch --gres=gpu:4 -o ... <this file>
 #   A 1xN mesh graph descriptor is written to the run dir and passed via TT_MESH_GRAPH_DESC_PATH;
@@ -19,6 +21,7 @@
 #   team: WANDB_ENTITY (default tum-tt-lab-runs, set in jureca/env.sh)
 set -eo pipefail
 source jureca/env.sh
+export HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1  # ImageNet from the local Hugging Face cache
 NDEV=${NDEV:-1}
 echo "host: $(hostname)  Slurm chips: $TT_VISIBLE_DEVICES  NDEV: $NDEV  args: ${ARGS:-<defaults>}"
 

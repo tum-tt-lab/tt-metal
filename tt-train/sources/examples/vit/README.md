@@ -1,19 +1,23 @@
-# ViT on CIFAR-10 (Python, ttml)
+# ViT on CIFAR-10 and ImageNet (Python, ttml)
 
-Trains a Vision Transformer from scratch on CIFAR-10 with ttml autograd on one device, or data-parallel
-(DDP) on several chips of the Blackhole Galaxy.
+Trains a Vision Transformer from scratch on CIFAR-10 or ImageNet-1k with ttml autograd on one device, or
+data-parallel (DDP) on several chips of the Blackhole Galaxy.
 
 | File | What |
 |---|---|
 | `ttml/models/vit/` (in `sources/ttml/`) | `ViT`, `ViTConfig`, `patchify`, `select_first_token` |
 | `train_vit.py` | training loop: AdamW, warmup + cosine LR, grad clipping, test eval each epoch, DDP |
-| `dataset.py` | CIFAR-10 binary loader, crop/flip augmentation; run it directly to download |
+| `data.py` | batch loading shared by the datasets: DataLoader worker processes load, augment, normalize and patchify |
+| `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
+| `imagenet.py` | ImageNet-1k from the Hugging Face cache, random-resized-crop/flip; run it directly to download |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips); logs to CSV and offline wandb |
 
 ## Model
 
-Defaults are ViT-Tiny (dim 192, 12 blocks, 3 heads, MLP 768, ~5.4M params) on native 32x32 images
-with 4x4 patches. Details (see the module docstring):
+`--model vit-ti/4` (default): ViT-Tiny (dim 192, 12 blocks, 3 heads, ~5.4M params) with 4x4 patches,
+for native 32x32 CIFAR images. `--model vit-s/16`: ViT-S/16 (dim 384, 12 blocks, 6 heads, ~22M params)
+with 16x16 patches, for 224x224 ImageNet (197 tokens padded to 224). Image size and number of classes
+come from `--dataset`. Details (see the module docstring; numbers for ViT-Tiny on CIFAR):
 
 - **Patch embedding**: host-side `patchify` + `LinearLayer(48 -> dim)`, the same as a stride-4 conv.
 - **[CLS]**: input row 0 is zero, so after the patch Linear it is `bias + pos[0]`, a learnable vector.
@@ -23,13 +27,16 @@ with 4x4 patches. Details (see the module docstring):
 ## Run
 
 ```bash
-python tt-train/sources/examples/vit/dataset.py      # once, on a login node (compute nodes have no internet)
+python tt-train/sources/examples/vit/cifar10.py      # once, on a login node (compute nodes have no internet)
+python tt-train/sources/examples/vit/imagenet.py     # once, after accepting the terms + `hf auth login`
 # JURECA, from the repo root:
 ARGS="--max-steps 50 --eval-batches 2" sbatch -t 00:15:00 -o $TT_BASE/logs/%x-%j.log \
     tt-train/sources/examples/vit/train_vit.sbatch          # smoke run
 sbatch -t 04:00:00 -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/train_vit.sbatch
 NDEV=8 sbatch --gres=gpu:8 -t 00:20:00 -o $TT_BASE/logs/%x-%j.log \
     tt-train/sources/examples/vit/train_vit.sbatch          # DDP on 8 chips
+ARGS="--dataset imagenet --model vit-s/16 --loader-workers 8 --max-steps 50 --eval-batches 2" \
+    sbatch -c 8 -t 00:20:00 -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/train_vit.sbatch
 ```
 
 Metrics go to `$TT_BASE/runs/vit-<jobid>/metrics.csv` and to an offline wandb run in the same
@@ -50,7 +57,7 @@ training flags.
   identical. Same-shape gradients (the 12 blocks' qkv weights, ...) are concatenated and averaged in one
   collective each (~13 instead of ~150 per-parameter all-reduces); the result matches per-parameter
   sync up to one bf16 rounding step in a few elements.
-- Host data prep (augment + patchify) runs in `--loader-workers` threads ahead of the device; at 8
+- Host data prep (augment + patchify) runs in `--loader-workers` processes ahead of the device; at 8
   chips the 1024-image global batch would otherwise make the host the bottleneck.
 - Learning rate and warmup are **not** rescaled automatically: the global batch grows with N, so
   steps per epoch shrink by N (warmup is in epochs, so it shrinks too). Tune `--lr` for large N.
