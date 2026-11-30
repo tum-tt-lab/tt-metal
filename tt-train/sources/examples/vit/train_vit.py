@@ -2,16 +2,21 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Train a ViT from scratch on CIFAR-10 with ttml, on one device or data-parallel (DDP) on several.
+"""Train a ViT from scratch on CIFAR-10 or ImageNet-1k with ttml, on one device or data-parallel (DDP) on several.
 
-DDP (--num-devices N > 1): the devices form a 1xN mesh. Parameters are replicated, every global
-batch of N * --batch-size images is split along the batch dim (each device gets --batch-size), and
-after backward the gradients are averaged over the mesh (all-reduce over the Ethernet fabric), so
-every device applies the same AdamW update. Needs TT_MESH_GRAPH_DESC_PATH pointing at a 1xN mesh
-graph descriptor whose devices are Ethernet-linked (train_vit.sbatch with NDEV=N sets this up).
+DDP (--num-devices N > 1): the devices form a 1xN mesh. Parameters are replicated, every micro-batch
+of N * --batch-size images is split along the batch dim (each device gets --batch-size), and after
+backward the gradients are averaged over the mesh (all-reduce over the Ethernet fabric), so every
+device applies the same AdamW update. Needs TT_MESH_GRAPH_DESC_PATH pointing at a 1xN mesh graph
+descriptor whose devices are Ethernet-linked (train_vit.sbatch with NDEV=N sets this up).
 
-Example (1 chip, smoke test):
+Gradient accumulation (--accum-steps K): each optimizer step runs K micro-batches, so the global batch
+is K * N * --batch-size. ViT-S/16 on ImageNet with the global batch 1024 of Beyer et al. 2022:
+1 chip --accum-steps 8, 8 chips --accum-steps 1 (--batch-size 128 in both).
+
+Examples (1 chip, smoke tests):
     python tt-train/sources/examples/vit/train_vit.py --max-steps 50 --eval-batches 2
+    python tt-train/sources/examples/vit/train_vit.py --dataset imagenet --model vit-s/16 --max-steps 20 --eval-batches 2
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from pathlib import Path
 import numpy as np
 import ttnn
 import ttml
+from ttml.checkpointing import load_checkpoint, save_checkpoint
 from ttml.common.run_logger import RunLogger
 from ttml.common.utils import no_grad, set_seed
 from ttml.models.vit import ViT, ViTConfig, patchify
@@ -36,10 +42,15 @@ from ttml.models.vit import ViT, ViTConfig, patchify
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cifar10  # noqa: E402
 import data  # noqa: E402
+import imagenet  # noqa: E402
 
-DATASETS = {"cifar10": cifar10.CIFAR10}
+DATASETS = {"cifar10": cifar10.CIFAR10, "imagenet": imagenet.ImageNet}
 MODELS = {
-    "vit-ti/4": dict(patch_size=4, embedding_dim=192, num_heads=3, num_blocks=12),  # ViT-Tiny for 32x32 CIFAR
+    # ViT-Tiny with 4x4 patches for 32x32 CIFAR
+    "vit-ti/4": dict(patch_size=4, embedding_dim=192, num_heads=3, num_blocks=12, dropout=0.1),
+    # ViT-S/16 of "Better plain ViT baselines" (Beyer et al. 2022): GAP, fixed sincos2d posemb, tanh pre-logits
+    "vit-s/16": dict(patch_size=16, embedding_dim=384, num_heads=6, num_blocks=12, dropout=0.0,
+                     pool="gap", posemb="sincos2d", head="mlp"),  # fmt: skip
 }
 
 
@@ -47,20 +58,23 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     m = p.add_argument_group("model (image size and classes come from the dataset)")
     m.add_argument("--model", choices=MODELS, default="vit-ti/4")
-    m.add_argument("--dropout", type=float, default=0.1)
+    m.add_argument("--dropout", type=float, default=None, help="default: the model's (vit-ti/4 0.1, vit-s/16 0)")
     t = p.add_argument_group("training")
     t.add_argument("--dataset", choices=DATASETS, default="cifar10")
     t.add_argument("--data-dir", type=Path, default=None, help="dataset location (default: the dataset's own)")
-    t.add_argument("--batch-size", type=int, default=128, help="per device; global batch = this * --num-devices")
+    t.add_argument("--batch-size", type=int, default=128, help="per device and micro-batch")
     t.add_argument("--num-devices", type=int, default=1, help="> 1: data-parallel over a 1xN device mesh")
+    t.add_argument("--accum-steps", type=int, default=1, help="micro-batches per optimizer step (gradient accumulation)")
     t.add_argument("--epochs", type=int, default=100)
     t.add_argument("--max-steps", type=int, default=0, help="> 0 stops after this many steps")
     t.add_argument("--lr", type=float, default=1e-3)
     t.add_argument("--min-lr-factor", type=float, default=0.01)
     t.add_argument("--warmup-epochs", type=float, default=5.0)
+    t.add_argument("--warmup-steps", type=int, default=0, help="> 0 overrides --warmup-epochs")
     t.add_argument("--weight-decay", type=float, default=0.05)
     t.add_argument("--clip-grad-norm", type=float, default=1.0, help="0 disables clipping")
     t.add_argument("--no-augment", action="store_true")
+    t.add_argument("--mixup", type=float, default=0.0, help="mixup Beta(a, a) parameter; 0 disables")
     t.add_argument(
         "--loader-workers",
         type=int,
@@ -68,17 +82,29 @@ def parse_args() -> argparse.Namespace:
         help="host processes that load, augment and patchify upcoming batches while the device trains (0: inline)",
     )
     t.add_argument("--seed", type=int, default=42)
-    o = p.add_argument_group("eval / logging")
+    o = p.add_argument_group("eval / logging / checkpoints")
     o.add_argument("--eval-every", type=int, default=1, help="evaluate every N epochs")
     o.add_argument("--eval-batches", type=int, default=0, help="> 0 limits each eval split to N batches")
     o.add_argument("--log-every", type=int, default=20)
     o.add_argument("--metrics", type=Path, default=None, help="CSV file for step/loss/lr/accuracy")
     o.add_argument("--wandb-project", default=None, help="log to this wandb project (off if unset)")
     o.add_argument("--wandb-name", default=None, help="wandb run name (default: vit-<slurm job id>)")
-    return p.parse_args()
+    o.add_argument("--checkpoint", type=Path, default=None, help="saved after every epoch, resumed from if present")
+    args = p.parse_args()
+    if args.num_devices < 1 or args.accum_steps < 1:
+        p.error("--num-devices and --accum-steps must be >= 1")
+    return args
 
 
-TRAIN_COLUMNS = ["epoch", "images_seen", "train/loss", "train/loss_device_bf16", "train/lr", "train/img_per_s"]
+TRAIN_COLUMNS = [
+    "epoch",
+    "images_seen",
+    "train/loss",
+    "train/loss_device_bf16",
+    "train/lr",
+    "train/img_per_s",
+    "train/data_wait",  # share of the time spent waiting for the loader workers
+]
 EVAL_METRICS = ["loss", "prec@1"]  # logged as <split>/<metric>, e.g. test/prec@1
 
 
@@ -157,6 +183,12 @@ def host_logits(devices: Devices, logits: ttml.autograd.Tensor, config: ViTConfi
     return devices.to_numpy(logits).astype(np.float32).reshape(-1, config.num_classes)
 
 
+def host_loss(logits: np.ndarray, b: data.Batch) -> float:
+    """The training loss of a batch, mixup included."""
+    loss = host_cross_entropy(logits, b.labels)
+    return loss if b.lam == 1.0 else b.lam * loss + (1.0 - b.lam) * host_cross_entropy(logits, b.mix_labels)
+
+
 def host_cross_entropy(logits: np.ndarray, y: np.ndarray) -> float:
     """Mean CE in fp32 on the host. The device loss is a bf16 scalar whose batch mean is too coarse to log."""
     z = logits - logits.max(axis=1, keepdims=True)
@@ -188,15 +220,25 @@ def create_optimizer(params, lr: float, weight_decay: float):
     )
 
 
-def train_step(model: ViT, optimizer, devices: Devices, params, tt_x, tt_y, clip_grad_norm: float):
-    """One optimizer step: forward, backward, DDP gradient average, clipping, update. Returns (logits, loss).
+def train_step(model: ViT, optimizer, devices: Devices, params, batches: list[data.Batch], clip_grad_norm: float):
+    """One optimizer step: forward and backward of each micro-batch (gradients accumulate), DDP gradient
+    average, clipping, update. Returns the last micro-batch's (logits, loss).
 
-    The caller sets the learning rate before and calls ctx.reset_graph() once it has read the outputs.
+    With mixup the loss is lam * CE(labels) + (1 - lam) * CE(mix_labels). The caller sets the learning rate
+    before and calls ctx.reset_graph() once it has read the outputs.
     """
     optimizer.zero_grad()
-    logits = model(tt_x)
-    loss = ttml.ops.loss.cross_entropy_loss(logits, tt_y, ttml.ops.ReduceType.MEAN)
-    loss.backward(False)
+    for i, b in enumerate(batches):
+        if i > 0:
+            devices.ctx.reset_graph()  # the previous micro-batch's graph; its gradients stay in the parameters
+        tt_x, tt_y = devices.to_device(b.inputs, b.labels)
+        logits = model(tt_x)
+        loss = ttml.ops.loss.cross_entropy_loss(logits, tt_y, ttml.ops.ReduceType.MEAN)
+        if b.lam < 1.0:
+            tt_y_mix = devices.labels(b.mix_labels)
+            loss_mix = ttml.ops.loss.cross_entropy_loss(logits, tt_y_mix, ttml.ops.ReduceType.MEAN)
+            loss = loss * b.lam + loss_mix * (1.0 - b.lam)
+        (loss * (1.0 / len(batches)) if len(batches) > 1 else loss).backward(False)
     devices.sync_gradients(params)  # clip below sees the averaged gradients
     if clip_grad_norm > 0:
         ttml.core.clip_grad_norm(params, clip_grad_norm, 2.0, False)
@@ -225,27 +267,22 @@ def evaluate(model: ViT, devices: Devices, batches, config: ViTConfig) -> tuple[
 
 def main() -> None:
     args = parse_args()
-    if args.num_devices < 1:
-        raise SystemExit("--num-devices must be >= 1")
     set_seed(args.seed)
-    global_batch = args.batch_size * args.num_devices
+    micro_batch = args.batch_size * args.num_devices  # images per forward/backward over all devices
+    global_batch = micro_batch * args.accum_steps  # images per optimizer step
 
     dataset_cls = DATASETS[args.dataset]
     train_split, *eval_splits = dataset_cls.SPLITS
     train_set = dataset_cls(train_split, args.data_dir)
     eval_sets = {split: dataset_cls(split, args.data_dir) for split in eval_splits}
     print(f"{args.dataset}: " + ", ".join(f"{s} {len(d)}" for s, d in {train_split: train_set, **eval_sets}.items()))
-    config = ViTConfig(
-        image_size=dataset_cls.IMAGE_SIZE,
-        num_classes=dataset_cls.NUM_CLASSES,
-        dropout=args.dropout,
-        **MODELS[args.model],
-    )
+    model_args = MODELS[args.model] | ({} if args.dropout is None else {"dropout": args.dropout})
+    config = ViTConfig(image_size=dataset_cls.IMAGE_SIZE, num_classes=dataset_cls.NUM_CLASSES, **model_args)
 
     # Before the devices open (see data.Loader).
-    loader = functools.partial(data.Loader, batch_size=global_batch, prepare=functools.partial(patchify, config=config),
+    loader = functools.partial(data.Loader, batch_size=micro_batch, prepare=functools.partial(patchify, config=config),
                                workers=args.loader_workers, seed=args.seed)  # fmt: skip
-    train_loader = loader(train_set, augment=not args.no_augment)
+    train_loader = loader(train_set, augment=not args.no_augment, mixup=args.mixup)
     eval_loaders = {split: loader(d) for split, d in eval_sets.items()}
 
     devices = Devices(args.num_devices)
@@ -263,11 +300,17 @@ def main() -> None:
 
         steps_per_epoch = len(train_set) // global_batch  # drop the last partial batch
         total_steps = args.max_steps or args.epochs * steps_per_epoch
-        warmup_steps = int(args.warmup_epochs * steps_per_epoch)
+        warmup_steps = args.warmup_steps or int(args.warmup_epochs * steps_per_epoch)
         print(
             f"{total_steps} steps ({steps_per_epoch}/epoch), global batch {global_batch} "
-            f"({args.num_devices} device(s) x {args.batch_size}), warmup {warmup_steps}"
+            f"({args.accum_steps} accum x {args.num_devices} device(s) x {args.batch_size}), warmup {warmup_steps}"
         )
+
+        step, epoch = 0, 0
+        if args.checkpoint and args.checkpoint.exists():
+            header = load_checkpoint(str(args.checkpoint), model_params=params, optimizer=optimizer)
+            step, epoch = header["step"], header["epoch"]
+            print(f"resumed from {args.checkpoint}: epoch {epoch}, step {step}")
 
         job_id = os.environ.get("SLURM_JOB_ID")
         logger = RunLogger(
@@ -287,43 +330,50 @@ def main() -> None:
         logger.summary(n_params=n_params, total_steps=total_steps)
         with logger:
             model.train()
-            step, epoch, last_log_step = 0, 0, 0
-            t0 = time.time()
+            first_step = last_log_step = step  # first_step > 0 after a resume
+            data_wait, t0 = 0.0, time.time()
 
             def log(row: dict) -> None:
                 logger.log({"epoch": epoch, "images_seen": step * global_batch, **row}, step=step)
 
             while step < total_steps:
-                for b in train_loader.epoch(epoch):
+                micro_batches = train_loader.epoch(epoch)
+                for _ in range(steps_per_epoch):
                     if step >= total_steps:
                         break
+                    t = time.time()
+                    batches = [next(micro_batches) for _ in range(args.accum_steps)]
+                    data_wait += time.time() - t
                     lr = lr_at(step, total_steps, warmup_steps, args.lr, args.min_lr_factor)
                     optimizer.set_lr(lr)
-                    tt_x, tt_y = devices.to_device(b.inputs, b.labels)
-                    logits, loss = train_step(model, optimizer, devices, params, tt_x, tt_y, args.clip_grad_norm)
+                    logits, loss = train_step(model, optimizer, devices, params, batches, args.clip_grad_norm)
                     step += 1
 
-                    if step % args.log_every == 0 or step == 1:
-                        loss_val = host_cross_entropy(host_logits(devices, logits, config), b.labels)
+                    if step % args.log_every == 0 or step == first_step + 1:
+                        loss_val = host_loss(host_logits(devices, logits, config), batches[-1])
                         device_loss = float(devices.to_numpy(loss).mean())  # mean of per-device means
-                        # after the reads above, which wait for the device; step 1 includes compilation
-                        ips = (step - last_log_step) * global_batch / (time.time() - t0) if step > 1 else 0.0
-                        t0, last_log_step = time.time(), step
+                        # after the reads above, which wait for the device; a run's first step includes compilation
+                        row = {"train/loss": loss_val, "train/loss_device_bf16": device_loss, "train/lr": lr}
+                        if step > first_step + 1:
+                            elapsed = time.time() - t0
+                            row |= {"train/img_per_s": (step - last_log_step) * global_batch / elapsed,
+                                    "train/data_wait": data_wait / elapsed}  # fmt: skip
+                        t0, last_log_step, data_wait = time.time(), step, 0.0
                         print(
                             f"step {step:6d}  epoch {epoch}  lr {lr:.2e}  loss {loss_val:.4f} "
-                            f"(device bf16 {device_loss:.4f})  {ips:7.1f} img/s",
+                            f"(device bf16 {device_loss:.4f})  {row.get('train/img_per_s', 0.0):7.1f} img/s  "
+                            f"data wait {row.get('train/data_wait', 0.0):.0%}",
                             flush=True,
                         )
-                        row = {"train/loss": loss_val, "train/loss_device_bf16": device_loss, "train/lr": lr}
-                        log(row | ({"train/img_per_s": ips} if step > 1 else {}))
+                        log(row)
                     ctx.reset_graph()
 
                 epoch += 1
                 if epoch % args.eval_every == 0 or step >= total_steps:
                     row = {}
                     for split, split_loader in eval_loaders.items():
-                        batches = split_loader.in_order(args.eval_batches)
-                        row[f"{split}/loss"], row[f"{split}/prec@1"] = evaluate(model, devices, batches, config)
+                        split_batches = split_loader.in_order(args.eval_batches)
+                        row[f"{split}/loss"], row[f"{split}/prec@1"] = evaluate(model, devices, split_batches, config)
                     print(
                         f"== epoch {epoch}  step {step}  "
                         + "  ".join(f"{split} loss {row[f'{split}/loss']:.4f} prec@1 {row[f'{split}/prec@1'] * 100:.2f}%"
@@ -331,7 +381,10 @@ def main() -> None:
                         flush=True,
                     )
                     log(row)
-                    t0, last_log_step = time.time(), step
+                if args.checkpoint:
+                    save_checkpoint(str(args.checkpoint), header={"epoch": epoch, "step": step},
+                                    model_params=params, optimizer=optimizer)  # fmt: skip
+                t0, last_log_step, data_wait = time.time(), step, 0.0  # rates without eval and checkpointing
     finally:
         devices.close()
 
