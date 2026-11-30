@@ -49,18 +49,6 @@ def parse_args() -> argparse.Namespace:
     t.add_argument("--data-dir", type=Path, default=dataset.default_data_dir())
     t.add_argument("--batch-size", type=int, default=128, help="per device; global batch = this * --num-devices")
     t.add_argument("--num-devices", type=int, default=1, help="> 1: data-parallel over a 1xN device mesh")
-    t.add_argument(
-        "--grad-sync",
-        choices=["bucketed", "per-param"],
-        default="bucketed",
-        help="DDP gradient all-reduce: one per group of same-shape parameters, or one per parameter",
-    )
-    t.add_argument(
-        "--grad-reduce-dtype",
-        choices=["fp32", "bf16"],
-        default="fp32",
-        help="DDP: dtype the cross-device gradient sum runs in (the averaged gradient is cast back to bf16)",
-    )
     t.add_argument("--epochs", type=int, default=100)
     t.add_argument("--max-steps", type=int, default=0, help="> 0 stops after this many steps")
     t.add_argument("--lr", type=float, default=1e-3)
@@ -93,7 +81,6 @@ METRIC_COLUMNS = [
     "train/loss_device_bf16",
     "train/lr",
     "train/img_per_s",
-    "train/grad_sync_ms",
     "test/loss",
     "test/acc",
 ]
@@ -109,12 +96,10 @@ class Devices:
     """
 
     DP_AXIS = 1  # mesh (1, N): the data-parallel axis
-    REDUCE_DTYPES = {"fp32": ttnn.DataType.FLOAT32, "bf16": ttnn.DataType.BFLOAT16}
+    REDUCE_DTYPE = ttnn.DataType.FLOAT32  # the cross-device gradient sum; the average is cast back to bf16
 
-    def __init__(self, num_devices: int, grad_sync: str = "bucketed", grad_reduce_dtype: str = "fp32") -> None:
+    def __init__(self, num_devices: int) -> None:
         self.n = num_devices
-        self.grad_sync = grad_sync
-        self.reduce_dtype = self.REDUCE_DTYPES[grad_reduce_dtype]
         self.ctx = ttml.autograd.AutoContext.get_instance()
         if self.n > 1:
             ttml.open_device_mesh(ttml.Mesh((1, self.n), ("_", "dp")))
@@ -143,20 +128,15 @@ class Devices:
         return t.to_numpy(composer=self.composer) if self.composer is not None else t.to_numpy()
 
     def sync_gradients(self, params) -> None:
-        """DDP: average gradients over all devices (no-op on one device).
+        """DDP: average gradients over all devices (no-op on one device), summing in fp32.
 
-        "per-param" is ttml's synchronize_gradients: one all-reduce per parameter (~150 for ViT-Tiny).
-        Each all-reduce is latency-bound at these sizes, so "bucketed" concatenates the gradients of
-        same-shape parameters (e.g. the 12 blocks' qkv weights) along dim 0, all-reduces each bucket
-        once and slices the averaged gradients back out: ~13 collectives, the same result.
-
-        Both sum in self.reduce_dtype (--grad-reduce-dtype): with fp32 the bf16 gradients are cast up,
-        summed and averaged in fp32 and cast back, so the sum over N devices does not lose bf16 precision.
+        ttml's synchronize_gradients does one all-reduce per parameter (~150 for ViT-Tiny), each
+        latency-bound at these sizes. Instead, the gradients of same-shape parameters (e.g. the 12
+        blocks' qkv weights) are concatenated along dim 0, each bucket is averaged once and the result is
+        sliced back out: ~13 collectives. The result matches per-parameter sync up to one bf16 rounding step
+        in a few elements.
         """
         if self.n == 1:
-            return
-        if self.grad_sync == "per-param":
-            ttml.core.distributed.synchronize_gradients(params, reduce_dtype=self.reduce_dtype)
             return
         buckets = collections.defaultdict(list)
         for t in params.values():
@@ -166,7 +146,7 @@ class Devices:
         for (shape, _), members in buckets.items():
             grads = [g for _, g in members]
             flat = grads[0] if len(grads) == 1 else ttnn.concat(grads, dim=0)
-            avg = ttml.core.distributed.synchronize_tensor(flat, [self.DP_AXIS], reduce_dtype=self.reduce_dtype)
+            avg = ttml.core.distributed.synchronize_tensor(flat, [self.DP_AXIS], reduce_dtype=self.REDUCE_DTYPE)
             if len(members) == 1:
                 members[0][0].set_grad(avg)
                 continue
@@ -224,6 +204,38 @@ def lr_at(step: int, total: int, warmup: int, base: float, min_factor: float) ->
     return base * (min_factor + (1 - min_factor) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
+def create_optimizer(params, lr: float, weight_decay: float):
+    """AdamW; no weight decay on biases, LayerNorm and position embeddings."""
+    return ttml.optimizers.create_optimizer(
+        {
+            "type": "AdamW",
+            "lr": lr,
+            "beta1": 0.9,
+            "beta2": 0.999,
+            "epsilon": 1e-8,
+            "weight_decay": weight_decay,
+            "param_groups": [{"modules": ["bias", "gamma", "beta", "pos_emb"], "weight_decay": 0.0}],
+        },
+        params,
+    )
+
+
+def train_step(model: ViT, optimizer, devices: Devices, params, tt_x, tt_y, clip_grad_norm: float):
+    """One optimizer step: forward, backward, DDP gradient average, clipping, update. Returns (logits, loss).
+
+    The caller sets the learning rate before and calls ctx.reset_graph() once it has read the outputs.
+    """
+    optimizer.zero_grad()
+    logits = model(tt_x)
+    loss = ttml.ops.loss.cross_entropy_loss(logits, tt_y, ttml.ops.ReduceType.MEAN)
+    loss.backward(False)
+    devices.sync_gradients(params)  # clip below sees the averaged gradients
+    if clip_grad_norm > 0:
+        ttml.core.clip_grad_norm(params, clip_grad_norm, 2.0, False)
+    optimizer.step()
+    return logits, loss
+
+
 def evaluate(
     model: ViT,
     devices: Devices,
@@ -265,7 +277,7 @@ def main() -> None:
     x_train, y_train, x_test, y_test = dataset.load(args.data_dir)
     print(f"CIFAR-10: train {x_train.shape}, test {x_test.shape} from {args.data_dir}")
 
-    devices = Devices(args.num_devices, args.grad_sync, args.grad_reduce_dtype)
+    devices = Devices(args.num_devices)
     ctx = devices.ctx
     pool = ThreadPoolExecutor(args.loader_workers) if args.loader_workers > 0 else None
     try:
@@ -284,19 +296,7 @@ def main() -> None:
             f"patch_dim {config.patch_dim}, params {n_params / 1e6:.2f}M"
         )
 
-        optimizer = ttml.optimizers.create_optimizer(
-            {
-                "type": "AdamW",
-                "lr": args.lr,
-                "beta1": 0.9,
-                "beta2": 0.999,
-                "epsilon": 1e-8,
-                "weight_decay": args.weight_decay,
-                # No weight decay on biases, LayerNorm and position embeddings.
-                "param_groups": [{"modules": ["bias", "gamma", "beta", "pos_emb"], "weight_decay": 0.0}],
-            },
-            params,
-        )
+        optimizer = create_optimizer(params, args.lr, args.weight_decay)
 
         steps_per_epoch = len(x_train) // global_batch  # drop the last partial batch
         total_steps = args.max_steps or args.epochs * steps_per_epoch
@@ -326,6 +326,10 @@ def main() -> None:
             model.train()
             step, epoch, last_log_step = 0, 0, 0
             t0 = time.time()
+
+            def log(row: dict) -> None:
+                logger.log({"epoch": epoch, "images_seen": step * global_batch, **row}, step=step)
+
             while step < total_steps:
                 perm = rng.permutation(len(x_train))
                 batches = train_batches(
@@ -335,44 +339,26 @@ def main() -> None:
                 for patches, yb in batches:
                     if step >= total_steps:
                         break
-                    tt_x, tt_y = devices.to_device(patches, yb)
-
                     lr = lr_at(step, total_steps, warmup_steps, args.lr, args.min_lr_factor)
                     optimizer.set_lr(lr)
-                    optimizer.zero_grad()
-                    logits = model(tt_x)
-                    loss = ttml.ops.loss.cross_entropy_loss(logits, tt_y, ttml.ops.ReduceType.MEAN)
-                    loss.backward(False)
-                    timed = step % args.log_every == args.log_every - 1  # the step logged below
-                    if timed and devices.n > 1:
-                        ttnn.synchronize_device(ctx.get_device())
-                        t_sync = time.time()
-                    devices.sync_gradients(params)  # DDP all-reduce; clip on the averaged grads
-                    if timed and devices.n > 1:
-                        ttnn.synchronize_device(ctx.get_device())
-                        sync_ms = (time.time() - t_sync) * 1e3
-                    if args.clip_grad_norm > 0:
-                        ttml.core.clip_grad_norm(params, args.clip_grad_norm, 2.0, False)
-                    optimizer.step()
-                    ctx.reset_graph()
+                    tt_x, tt_y = devices.to_device(patches, yb)
+                    logits, loss = train_step(model, optimizer, devices, params, tt_x, tt_y, args.clip_grad_norm)
                     step += 1
 
                     if step % args.log_every == 0 or step == 1:
                         loss_val = host_cross_entropy(host_logits(devices, logits, config), yb)
                         device_loss = float(devices.to_numpy(loss).mean())  # mean of per-device means
+                        # after the reads above, which wait for the device; step 1 includes compilation
                         ips = (step - last_log_step) * global_batch / (time.time() - t0) if step > 1 else 0.0
                         t0, last_log_step = time.time(), step
                         print(
-                            f"step {step:6d}  epoch {epoch}  lr {lr:.2e}  loss {loss_val:.4f} (device bf16 {device_loss:.4f})  {ips:7.1f} img/s"
-                            + (f"  grad sync {sync_ms:.1f} ms" if devices.n > 1 and step > 1 else ""),
+                            f"step {step:6d}  epoch {epoch}  lr {lr:.2e}  loss {loss_val:.4f} "
+                            f"(device bf16 {device_loss:.4f})  {ips:7.1f} img/s",
                             flush=True,
                         )
                         row = {"train/loss": loss_val, "train/loss_device_bf16": device_loss, "train/lr": lr}
-                        if step > 1:
-                            row["train/img_per_s"] = ips
-                        if devices.n > 1 and step % args.log_every == 0:
-                            row["train/grad_sync_ms"] = sync_ms
-                        logger.log({"epoch": epoch, "images_seen": step * global_batch, **row}, step=step)
+                        log(row | ({"train/img_per_s": ips} if step > 1 else {}))
+                    ctx.reset_graph()
 
                 epoch += 1
                 if epoch % args.eval_every == 0 or step >= total_steps:
@@ -383,15 +369,7 @@ def main() -> None:
                         f"== epoch {epoch}  step {step}  test loss {test_loss:.4f}  test acc {test_acc * 100:.2f}%",
                         flush=True,
                     )
-                    logger.log(
-                        {
-                            "epoch": epoch,
-                            "images_seen": step * global_batch,
-                            "test/loss": test_loss,
-                            "test/acc": test_acc,
-                        },
-                        step=step,
-                    )
+                    log({"test/loss": test_loss, "test/acc": test_acc})
                     t0, last_log_step = time.time(), step
     finally:
         if pool is not None:

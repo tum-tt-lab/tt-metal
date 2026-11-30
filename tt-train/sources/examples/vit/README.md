@@ -45,12 +45,11 @@ training flags.
 - `--batch-size` is **per device**; each step takes a global batch of `N * batch-size` images and
   shards it along the batch dim (`shard_tensor_to_mesh_mapper(device, 0)`). Logits/losses come back
   with `concat_mesh_to_tensor_composer(device, 0)` for logging and eval.
-- After backward, the gradients are averaged over the mesh (all-reduce over the Ethernet fabric), then
-  clipped and applied by AdamW, so all replicas stay identical. `--grad-sync bucketed` (default)
-  concatenates same-shape gradients (the 12 blocks' qkv weights, ...) and all-reduces each group
-  once (~13 collectives); `per-param` is ttml's `synchronize_gradients` (one per parameter, ~150).
-  Both give bit-identical losses; bucketed is a bit faster. The sum runs in fp32 by default
-  (`--grad-reduce-dtype fp32`: bf16 grads are cast up, averaged, cast back); `bf16` sums in bf16.
+- After backward, the gradients are averaged over the mesh (all-reduce over the Ethernet fabric, summed
+  in fp32 on device and cast back to bf16), then clipped and applied by AdamW, so all replicas stay
+  identical. Same-shape gradients (the 12 blocks' qkv weights, ...) are concatenated and averaged in one
+  collective each (~13 instead of ~150 per-parameter all-reduces); the result matches per-parameter
+  sync up to one bf16 rounding step in a few elements.
 - Host data prep (augment + patchify) runs in `--loader-workers` threads ahead of the device; at 8
   chips the 1024-image global batch would otherwise make the host the bottleneck.
 - Learning rate and warmup are **not** rescaled automatically: the global batch grows with N, so
