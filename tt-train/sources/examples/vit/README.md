@@ -7,7 +7,8 @@ Trains a Vision Transformer from scratch on CIFAR-10 with ttml autograd on one d
 |---|---|
 | `ttml/models/vit/` (in `sources/ttml/`) | `ViT`, `ViTConfig`, `patchify`, `select_first_token` |
 | `train_vit.py` | training loop: AdamW, warmup + cosine LR, grad clipping, test eval each epoch, DDP |
-| `dataset.py` | CIFAR-10 binary loader, crop/flip augmentation; run it directly to download |
+| `data.py` | batch loading shared by the datasets: worker processes load, augment, normalize and patchify |
+| `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips); logs to CSV and offline wandb |
 
 ## Model
@@ -23,7 +24,7 @@ with 4x4 patches. Details (see the module docstring):
 ## Run
 
 ```bash
-python tt-train/sources/examples/vit/dataset.py      # once, on a login node (compute nodes have no internet)
+python tt-train/sources/examples/vit/cifar10.py      # once, on a login node (compute nodes have no internet)
 # JURECA, from the repo root:
 ARGS="--max-steps 50 --eval-batches 2" sbatch -t 00:15:00 -o $TT_BASE/logs/%x-%j.log \
     tt-train/sources/examples/vit/train_vit.sbatch          # smoke run
@@ -35,7 +36,8 @@ NDEV=8 sbatch --gres=gpu:8 -t 00:20:00 -o $TT_BASE/logs/%x-%j.log \
 Metrics go to `$TT_BASE/runs/vit-<jobid>/metrics.csv` and to an offline wandb run in the same
 directory (team `tum-tt-lab-runs`, project `ttml-vit`; set `WANDB_PROJECT` / `WANDB_ENTITY` to change it, `NO_WANDB=1` to
 turn it off). Upload with `jureca/wandb_sync.sh` from a login node. `--help` lists the model and
-training flags.
+training flags. Every split other than the training split is evaluated after each epoch and logged as
+`<split>/loss` and `<split>/prec@1` (top-1 accuracy), e.g. `test/prec@1` for CIFAR-10.
 
 ## Data parallel (DDP)
 
@@ -50,7 +52,7 @@ training flags.
   identical. Same-shape gradients (the 12 blocks' qkv weights, ...) are concatenated and averaged in one
   collective each (~13 instead of ~150 per-parameter all-reduces); the result matches per-parameter
   sync up to one bf16 rounding step in a few elements.
-- Host data prep (augment + patchify) runs in `--loader-workers` threads ahead of the device; at 8
+- Host data prep (augment + patchify) runs in `--loader-workers` processes ahead of the device; at 8
   chips the 1024-image global batch would otherwise make the host the bottleneck.
 - Learning rate and warmup are **not** rescaled automatically: the global batch grows with N, so
   steps per epoch shrink by N (warmup is in epochs, so it shrinks too). Tune `--lr` for large N.
