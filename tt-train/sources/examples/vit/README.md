@@ -49,7 +49,8 @@ training flags.
   clipped and applied by AdamW, so all replicas stay identical. `--grad-sync bucketed` (default)
   concatenates same-shape gradients (the 12 blocks' qkv weights, ...) and all-reduces each group
   once (~13 collectives); `per-param` is ttml's `synchronize_gradients` (one per parameter, ~150).
-  Both give bit-identical losses; bucketed is a bit faster.
+  Both give bit-identical losses; bucketed is a bit faster. The sum runs in fp32 by default
+  (`--grad-reduce-dtype fp32`: bf16 grads are cast up, averaged, cast back); `bf16` sums in bf16.
 - Host data prep (augment + patchify) runs in `--loader-workers` threads ahead of the device; at 8
   chips the 1024-image global batch would otherwise make the host the bottleneck.
 - Learning rate and warmup are **not** rescaled automatically: the global batch grows with N, so

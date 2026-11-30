@@ -55,6 +55,12 @@ def parse_args() -> argparse.Namespace:
         default="bucketed",
         help="DDP gradient all-reduce: one per group of same-shape parameters, or one per parameter",
     )
+    t.add_argument(
+        "--grad-reduce-dtype",
+        choices=["fp32", "bf16"],
+        default="fp32",
+        help="DDP: dtype the cross-device gradient sum runs in (the averaged gradient is cast back to bf16)",
+    )
     t.add_argument("--epochs", type=int, default=100)
     t.add_argument("--max-steps", type=int, default=0, help="> 0 stops after this many steps")
     t.add_argument("--lr", type=float, default=1e-3)
@@ -103,10 +109,12 @@ class Devices:
     """
 
     DP_AXIS = 1  # mesh (1, N): the data-parallel axis
+    REDUCE_DTYPES = {"fp32": ttnn.DataType.FLOAT32, "bf16": ttnn.DataType.BFLOAT16}
 
-    def __init__(self, num_devices: int, grad_sync: str = "bucketed") -> None:
+    def __init__(self, num_devices: int, grad_sync: str = "bucketed", grad_reduce_dtype: str = "fp32") -> None:
         self.n = num_devices
         self.grad_sync = grad_sync
+        self.reduce_dtype = self.REDUCE_DTYPES[grad_reduce_dtype]
         self.ctx = ttml.autograd.AutoContext.get_instance()
         if self.n > 1:
             ttml.open_device_mesh(ttml.Mesh((1, self.n), ("_", "dp")))
@@ -141,11 +149,14 @@ class Devices:
         Each all-reduce is latency-bound at these sizes, so "bucketed" concatenates the gradients of
         same-shape parameters (e.g. the 12 blocks' qkv weights) along dim 0, all-reduces each bucket
         once and slices the averaged gradients back out: ~13 collectives, the same result.
+
+        Both sum in self.reduce_dtype (--grad-reduce-dtype): with fp32 the bf16 gradients are cast up,
+        summed and averaged in fp32 and cast back, so the sum over N devices does not lose bf16 precision.
         """
         if self.n == 1:
             return
         if self.grad_sync == "per-param":
-            ttml.core.distributed.synchronize_gradients(params)
+            ttml.core.distributed.synchronize_gradients(params, reduce_dtype=self.reduce_dtype)
             return
         buckets = collections.defaultdict(list)
         for t in params.values():
@@ -155,7 +166,7 @@ class Devices:
         for (shape, _), members in buckets.items():
             grads = [g for _, g in members]
             flat = grads[0] if len(grads) == 1 else ttnn.concat(grads, dim=0)
-            avg = ttml.core.distributed.synchronize_tensor(flat, [self.DP_AXIS])
+            avg = ttml.core.distributed.synchronize_tensor(flat, [self.DP_AXIS], reduce_dtype=self.reduce_dtype)
             if len(members) == 1:
                 members[0][0].set_grad(avg)
                 continue
@@ -254,7 +265,7 @@ def main() -> None:
     x_train, y_train, x_test, y_test = dataset.load(args.data_dir)
     print(f"CIFAR-10: train {x_train.shape}, test {x_test.shape} from {args.data_dir}")
 
-    devices = Devices(args.num_devices, args.grad_sync)
+    devices = Devices(args.num_devices, args.grad_sync, args.grad_reduce_dtype)
     ctx = devices.ctx
     pool = ThreadPoolExecutor(args.loader_workers) if args.loader_workers > 0 else None
     try:
