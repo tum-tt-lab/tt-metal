@@ -219,12 +219,13 @@ validate_env_dir() {
 # Apply Configuration
 # ============================================================================
 
-# Determine script directory (used for locating sibling scripts and OS detection)
+# Determine script directory (used for locating sibling scripts)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Import functions for detecting OS
-. "$SCRIPT_DIR/install_dependencies.sh" --source-only
-detect_os
+# OS id and version (only used for the defaults below). Read from /etc/os-release directly:
+# install_dependencies.sh, which used to provide detect_os, is not part of this repo.
+OS_ID=$(. /etc/os-release && echo "$ID")
+OS_VERSION=$(. /etc/os-release && echo "$VERSION_ID")
 
 # Apply configuration with precedence: arguments > OS detection > default
 # Python version

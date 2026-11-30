@@ -12,7 +12,7 @@ Done when `$TT_BASE/logs/tt-train-test-<id>.log` ends with `ALL TT-TRAIN SMOKE T
 |---|---|
 | `setup.sh` | Login node: init submodules, submit `build.sbatch`, then `test.sbatch` once it succeeds |
 | `build.sbatch` | Compute node: hwloc sysroot, venv, `build_metal.sh --build-tt-train`, lib64/ fix, `ttml` .pth files |
-| `test.sbatch` | Compute node, 1 chip: import, tiny autograd step, `test_gelu.py` |
+| `test.sbatch` | Compute node, 1 chip: build artifacts, `import ttnn, ttml`, tiny autograd step on the device |
 | `env.sh` | `source jureca/env.sh` in every job: paths, caches, venv |
 | `wandb_sync.sh` | Login node: upload offline wandb runs from `$TT_BASE/runs/*/wandb/` |
 
