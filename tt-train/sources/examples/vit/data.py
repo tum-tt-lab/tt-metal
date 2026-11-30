@@ -5,7 +5,7 @@
 """Batch loading for the ViT example, shared by the datasets (cifar10.py, imagenet.py).
 
 A dataset returns uint8 images and labels for given indices (augmented when given an rng). A Loader
-builds whole model-ready batches from it (load, augment, normalize, patchify) in torch DataLoader
+builds whole model-ready batches from it (load, augment, normalize, mixup, patchify) in torch DataLoader
 worker processes, ahead of the device. An epoch's sample order and each batch's random draws are pure
 functions of (seed, epoch, batch index), so results do not depend on the number of workers and a
 resumed run sees the same batches.
@@ -39,6 +39,8 @@ class ImageDataset(Protocol):
 class Batch(NamedTuple):
     inputs: np.ndarray  # prepare(normalized images)
     labels: np.ndarray  # (B,) int
+    mix_labels: np.ndarray  # mixup partner labels (the same as labels without mixup)
+    lam: float  # target = lam * labels + (1 - lam) * mix_labels; 1.0 without mixup
 
 
 def normalize(images: np.ndarray, mean, std) -> np.ndarray:
@@ -48,21 +50,34 @@ def normalize(images: np.ndarray, mean, std) -> np.ndarray:
     return (images.astype(np.float32) / 255.0 - mean) / std
 
 
+def mixup(images: np.ndarray, labels: np.ndarray, alpha: float, rng: np.random.Generator):
+    """big_vision mixup of a batch with itself rolled by one: lam ~ Beta(alpha, alpha), lam = max(lam, 1 - lam).
+
+    Returns (mixed images, partner labels, lam)."""
+    lam = float(rng.beta(alpha, alpha))
+    lam = max(lam, 1.0 - lam)
+    return lam * images + (1.0 - lam) * np.roll(images, 1, axis=0), np.roll(labels, 1), lam
+
+
 class _Batches(torch.utils.data.Dataset):
     """An (indices, seed or None) item -> one prepared batch; runs in the workers.
 
-    With a seed (and augment), the batch is augmented with draws from that seed."""
+    With a seed, the batch is augmented (if augment) and mixed (if mixup > 0) with draws from that seed."""
 
-    def __init__(self, dataset: ImageDataset, prepare: Callable, augment: bool) -> None:
-        self.dataset, self.prepare, self.augment = dataset, prepare, augment
+    def __init__(self, dataset: ImageDataset, prepare: Callable, augment: bool, mixup: float) -> None:
+        self.dataset, self.prepare, self.augment, self.mixup = dataset, prepare, augment, mixup
 
     def __getitem__(self, item):
         indices, seed = item
-        rng = None if seed is None or not self.augment else np.random.default_rng(seed)
-        images, labels = self.dataset.load(indices, rng)
+        rng = None if seed is None else np.random.default_rng(seed)
+        images, labels = self.dataset.load(indices, rng if self.augment else None)
         x = normalize(images, self.dataset.MEAN, self.dataset.STD)
+        labels = labels.astype(np.int64)
+        mix_labels, lam = labels, 1.0
+        if rng is not None and self.mixup > 0:
+            x, mix_labels, lam = mixup(x, labels, self.mixup, rng)
         # torch tensors travel through shared memory
-        return torch.from_numpy(self.prepare(x)), torch.from_numpy(labels.astype(np.int64))
+        return torch.from_numpy(self.prepare(x)), torch.from_numpy(labels), torch.from_numpy(mix_labels), lam
 
 
 class _Items:
@@ -95,11 +110,12 @@ class Loader:
         workers: int,
         seed: int = 0,
         augment: bool = False,
+        mixup: float = 0.0,
     ) -> None:
         self.dataset, self.batch_size, self.seed = dataset, batch_size, seed
         self._items = _Items()
         self._loader = torch.utils.data.DataLoader(
-            _Batches(dataset, prepare, augment),
+            _Batches(dataset, prepare, augment, mixup),
             sampler=self._items,
             batch_size=None,
             num_workers=workers,
@@ -121,7 +137,7 @@ class Loader:
         return self._run([(order[s : s + self.batch_size], [self.seed, epoch, b]) for b, s in enumerate(starts)])
 
     def in_order(self, max_batches: int = 0) -> Iterator[Batch]:
-        """The whole split in order (the last batch may be smaller), without augmentation.
+        """The whole split in order (the last batch may be smaller), without augmentation or mixup.
 
         max_batches > 0 stops after that many batches."""
         n = len(self.dataset)
@@ -130,5 +146,5 @@ class Loader:
 
     def _run(self, items: list) -> Iterator[Batch]:
         self._items.items = items
-        for inputs, labels in self._loader:
-            yield Batch(inputs.numpy(), labels.numpy())
+        for inputs, labels, mix_labels, lam in self._loader:
+            yield Batch(inputs.numpy(), labels.numpy(), mix_labels.numpy(), float(lam))
