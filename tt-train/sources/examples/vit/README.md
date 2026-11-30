@@ -1,29 +1,40 @@
-# ViT on CIFAR-10 (Python, ttml)
+# ViT on CIFAR-10 and ImageNet-1k (Python, ttml)
 
-Trains a Vision Transformer from scratch on CIFAR-10 with ttml autograd on one device, or data-parallel
-(DDP) on several chips of the Blackhole Galaxy.
+Trains a Vision Transformer from scratch with ttml autograd on one device, or data-parallel (DDP) on
+several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 ImageNet-1k baseline of
+[Beyer et al. 2022](https://arxiv.org/abs/2205.01580).
 
 | File | What |
 |---|---|
-| `ttml/models/vit/` (in `sources/ttml/`) | `ViT`, `ViTConfig`, `patchify`, `select_first_token` |
-| `train_vit.py` | training loop: AdamW, warmup + cosine LR, grad clipping, test eval each epoch, DDP |
-| `dataset.py` | CIFAR-10 binary loader, crop/flip augmentation; run it directly to download |
+| `ttml/models/vit/` (in `sources/ttml/`) | `ViT`, `ViTConfig`, `patchify`, autograd ops |
+| `train_vit.py` | training loop: AdamW, warmup + cosine LR, grad clipping, gradient accumulation, mixup, eval each epoch, checkpoints, DDP |
+| `data.py` | batch loading shared by the datasets: worker processes load, augment, normalize and patchify |
+| `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
+| `imagenet.py` | ImageNet-1k (packed), minival split, the paper's augmentation; run it directly to download and pack |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips); logs to CSV and offline wandb |
+| `prepare_imagenet.sbatch` | JURECA job that runs `imagenet.py` (download ~155 GB, pack; no chips) |
 
 ## Model
 
-Defaults are ViT-Tiny (dim 192, 12 blocks, 3 heads, MLP 768, ~5.4M params) on native 32x32 images
-with 4x4 patches. Details (see the module docstring):
+`--model vit-ti/4` (default): ViT-Tiny (dim 192, 12 blocks, 3 heads, MLP 768, ~5.4M params) on native
+32x32 images with 4x4 patches. Image size and number of classes come from `--dataset`. Details (see the
+module docstring):
 
 - **Patch embedding**: host-side `patchify` + `LinearLayer(48 -> dim)`, the same as a stride-4 conv.
 - **[CLS]**: input row 0 is zero, so after the patch Linear it is `bias + pos[0]`, a learnable vector.
 - **Padding**: 65 tokens are padded to 96 (multiple of 32); a key mask hides the padding in SDPA.
-- **Encoder**: NanoGPT's pre-LN `GPTBlock`, non-causal mask. **Head**: token 0 -> LayerNorm -> Linear (zero-init).
+- **Encoder**: pre-LN blocks (MHA + 4x GELU MLP), non-causal mask. **Head**: token 0 -> LayerNorm -> Linear (zero-init).
+
+`--model vit-s/16`: ViT-S/16 (dim 384, 12 blocks, 6 heads, ~22M params) with the `ViTConfig` options of
+Beyer et al.: global average pooling (`pool="gap"`, no [CLS] token), fixed 2D sin-cos position embedding
+(`posemb="sincos2d"`), tanh pre-logits layer (`head="mlp"`), no dropout. At 224px its 196 tokens are
+padded to 224. `attention="composite"` and `use_composite_layernorm` select unfused kernels, to compare
+optimised and unoptimised variants.
 
 ## Run
 
 ```bash
-python tt-train/sources/examples/vit/dataset.py      # once, on a login node (compute nodes have no internet)
+python tt-train/sources/examples/vit/cifar10.py      # once, on a login node (compute nodes have no internet)
 # JURECA, from the repo root:
 ARGS="--max-steps 50 --eval-batches 2" sbatch -t 00:15:00 -o $TT_BASE/logs/%x-%j.log \
     tt-train/sources/examples/vit/train_vit.sbatch          # smoke run
@@ -32,25 +43,27 @@ NDEV=8 sbatch --gres=gpu:8 -t 00:20:00 -o $TT_BASE/logs/%x-%j.log \
     tt-train/sources/examples/vit/train_vit.sbatch          # DDP on 8 chips
 ```
 
-Metrics go to `$TT_BASE/runs/vit-<jobid>/metrics.csv` and to an offline wandb run in the same
+Metrics go to `$TT_BASE/runs/<RUN_NAME>/metrics-<jobid>.csv` (default `RUN_NAME`: `vit-<jobid>`) and to an offline wandb run in the same
 directory (team `tum-tt-lab-runs`, project `ttml-vit`; set `WANDB_PROJECT` / `WANDB_ENTITY` to change it, `NO_WANDB=1` to
 turn it off). Upload with `jureca/wandb_sync.sh` from a login node. `--help` lists the model and
-training flags.
+training flags. Every split other than the training split is evaluated after each epoch and logged as
+`<split>/loss` and `<split>/prec@1` (top-1 accuracy), e.g. `test/prec@1` for CIFAR-10.
 
 ## Data parallel (DDP)
 
 `--num-devices N` (`NDEV=N` in the sbatch) opens a 1xN mesh with the DDP parallelism context:
 
 - Parameters (and the attention mask) are replicated; every device starts from the same weights.
-- `--batch-size` is **per device**; each step takes a global batch of `N * batch-size` images and
-  shards it along the batch dim (`shard_tensor_to_mesh_mapper(device, 0)`). Logits/losses come back
-  with `concat_mesh_to_tensor_composer(device, 0)` for logging and eval.
+- `--batch-size` is **per device**; each micro-batch of `N * batch-size` images is sharded along the
+  batch dim (`shard_tensor_to_mesh_mapper(device, 0)`). Logits/losses come back with
+  `concat_mesh_to_tensor_composer(device, 0)` for logging and eval. A step runs `--accum-steps`
+  micro-batches (default 1), so the global batch is `accum-steps * N * batch-size`.
 - After backward, the gradients are averaged over the mesh (all-reduce over the Ethernet fabric, summed
   in fp32 on device and cast back to bf16), then clipped and applied by AdamW, so all replicas stay
   identical. Same-shape gradients (the 12 blocks' qkv weights, ...) are concatenated and averaged in one
   collective each (~13 instead of ~150 per-parameter all-reduces); the result matches per-parameter
   sync up to one bf16 rounding step in a few elements.
-- Host data prep (augment + patchify) runs in `--loader-workers` threads ahead of the device; at 8
+- Host data prep (augment + patchify) runs in `--loader-workers` processes ahead of the device; at 8
   chips the 1024-image global batch would otherwise make the host the bottleneck.
 - Learning rate and warmup are **not** rescaled automatically: the global batch grows with N, so
   steps per epoch shrink by N (warmup is in epochs, so it shrinks too). Tune `--lr` for large N.
@@ -75,3 +88,36 @@ test accuracy in 5 min 40 s, vs 81.1% in 36 min on 1 chip (batch 128).
 On a busy node the free chips may not contain an N-chip line; the job then fails within seconds at
 device open (fabric placement error, e.g. "no PGD grouping ... no embeddable MGD fallback"). Resubmit
 when the node is less busy.
+
+## ImageNet-1k: ViT-S/16 baseline (Beyer et al. 2022)
+
+```bash
+# once (needs `hf auth login` and the accepted terms of ILSVRC/imagenet-1k; ~155 GB, no chips):
+sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/prepare_imagenet.sbatch
+# the recipe, global batch 1024 (128 per chip and micro-batch):
+RECIPE="--dataset imagenet --model vit-s/16 --epochs 90 --lr 1e-3 --warmup-steps 10000 --min-lr-factor 0 \
+  --weight-decay 0.1 --mixup 0.2 --loader-workers 7 --log-every 50"
+ARGS="$RECIPE --max-steps 20 --eval-batches 2" sbatch -c 8 -t 00:30:00 -o $TT_BASE/logs/%x-%j.log \
+    tt-train/sources/examples/vit/train_vit.sbatch                        # smoke run
+NDEV=8 RUN_NAME=vits16-8dev ARGS="$RECIPE" sbatch --gres=gpu:8 -c 8 -t 24:00:00 -o $TT_BASE/logs/%x-%j.log \
+    tt-train/sources/examples/vit/train_vit.sbatch                        # 8 chips, 1 x 8 x 128
+RUN_NAME=vits16-1dev ARGS="$RECIPE --accum-steps 8" sbatch -c 8 -t 24:00:00 -o $TT_BASE/logs/%x-%j.log \
+    tt-train/sources/examples/vit/train_vit.sbatch                        # 1 chip, 8 x 128
+# continue a run after the time limit (resumes from $TT_BASE/runs/<RUN_NAME>/ckpt.bin):
+#   the same command with RUN_NAME of that run and --dependency=afterany:<job id>
+```
+
+Recipe = the paper's Appendix A: batch 1024, 90 epochs, Adam (0.9, 0.999), lr 1e-3, 10k warmup
+steps, cosine to 0, weight decay on weight matrices only, clip 1.0, inception crop (5-100% area) + flip
++ RandAugment(2, 10) + mixup(0.2), eval resize 256 / crop 224, evaluated on `minival` (1% of train,
+held out) and `val`. Known differences from big_vision:
+
+- weight decay is `--weight-decay 0.1` because ttml AdamW multiplies it by lr (big_vision `wd=1e-4` is not)
+- torchvision RandAugment, not big_vision's TF op set (same strength scale: 10 = maximum)
+- ttml initialisers (normal 0.02) instead of big_vision's (lecun normal / xavier uniform)
+- bf16 activations and parameters; big_vision keeps fp32 params with a bf16 Adam first moment
+- mixup draws one mix per micro-batch (all devices together); big_vision draws one per device batch
+
+Speed (jrc0950, one epoch = 1238 steps, earlier version of this pipeline): 39 min on 1 chip (544
+img/s), 12.7 min on 8 chips (1716 img/s). The 8-chip run is CPU-bound at `-c 8`: `train/data_wait`
+was ~23%.
