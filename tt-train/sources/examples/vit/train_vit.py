@@ -78,7 +78,6 @@ METRIC_COLUMNS = [
     "epoch",
     "images_seen",
     "train/loss",
-    "train/loss_device_bf16",
     "train/lr",
     "train/img_per_s",
     "test/loss",
@@ -115,7 +114,7 @@ class Devices:
         ttml.close_device_mesh()  # closes the device (and fabric) in both modes
 
     def to_device(self, patches: np.ndarray, y: np.ndarray):
-        """Host batch (from host_batch) -> (patches, labels) on device; with N devices each gets len / N samples."""
+        """Host (patches, labels) -> device tensors; with N devices each gets len / N samples."""
         assert len(patches) % self.n == 0, f"batch {len(patches)} not divisible by {self.n} devices"
         tt_x = ttml.autograd.Tensor.from_numpy(patches, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, self.mapper)
         tt_y = ttml.autograd.Tensor.from_numpy(
@@ -155,11 +154,6 @@ class Devices:
                 t.set_grad(ttnn.slice(avg, [i * k, 0, 0, 0], [(i + 1) * k, *shape[1:]]))
 
 
-def host_batch(x_uint8: np.ndarray, config: ViTConfig) -> np.ndarray:
-    """uint8 images -> normalized, patchified float32 model input (host side)."""
-    return patchify(dataset.normalize(x_uint8), config)
-
-
 def train_batches(pool, x, y, perm, global_batch, steps, config, augment, rng, lookahead):
     """Yield one epoch of (patches, labels) training batches in perm order.
 
@@ -173,7 +167,7 @@ def train_batches(pool, x, y, perm, global_batch, steps, config, augment, rng, l
     def make(b: int):
         idx = perm[b * global_batch : (b + 1) * global_batch]
         xb = dataset.augment(x[idx], np.random.default_rng(seeds[b])) if augment else x[idx]
-        return host_batch(xb, config), y[idx]
+        return patchify(dataset.normalize(xb), config), y[idx]
 
     if pool is None:
         yield from (make(b) for b in range(steps))
@@ -202,22 +196,6 @@ def lr_at(step: int, total: int, warmup: int, base: float, min_factor: float) ->
         return base * (step + 1) / warmup
     progress = min(1.0, (step - warmup) / max(1, total - warmup))
     return base * (min_factor + (1 - min_factor) * 0.5 * (1 + math.cos(math.pi * progress)))
-
-
-def create_optimizer(params, lr: float, weight_decay: float):
-    """AdamW; no weight decay on biases, LayerNorm and position embeddings."""
-    return ttml.optimizers.create_optimizer(
-        {
-            "type": "AdamW",
-            "lr": lr,
-            "beta1": 0.9,
-            "beta2": 0.999,
-            "epsilon": 1e-8,
-            "weight_decay": weight_decay,
-            "param_groups": [{"modules": ["bias", "gamma", "beta", "pos_emb"], "weight_decay": 0.0}],
-        },
-        params,
-    )
 
 
 def train_step(model: ViT, optimizer, devices: Devices, params, tt_x, tt_y, clip_grad_norm: float):
@@ -257,7 +235,7 @@ def evaluate(
             pad = -len(xb) % devices.n
             xp = np.concatenate([xb, np.repeat(xb[:1], pad, axis=0)]) if pad else xb
             yp = np.concatenate([yb, np.repeat(yb[:1], pad, axis=0)]) if pad else yb
-            tt_x, _ = devices.to_device(host_batch(xp, config), yp)
+            tt_x, _ = devices.to_device(patchify(dataset.normalize(xp), config), yp)
             logits = host_logits(devices, model(tt_x), config)[: len(xb)]
             correct += int((logits.argmax(axis=1) == yb).sum())
             loss_sum += host_cross_entropy(logits, yb) * len(xb)
@@ -296,7 +274,18 @@ def main() -> None:
             f"patch_dim {config.patch_dim}, params {n_params / 1e6:.2f}M"
         )
 
-        optimizer = create_optimizer(params, args.lr, args.weight_decay)
+        optimizer = ttml.optimizers.create_optimizer(
+            {  # AdamW; no weight decay on biases, LayerNorm and position embeddings
+                "type": "AdamW",
+                "lr": args.lr,
+                "beta1": 0.9,
+                "beta2": 0.999,
+                "epsilon": 1e-8,
+                "weight_decay": args.weight_decay,
+                "param_groups": [{"modules": ["bias", "gamma", "beta", "pos_emb"], "weight_decay": 0.0}],
+            },
+            params,
+        )
 
         steps_per_epoch = len(x_train) // global_batch  # drop the last partial batch
         total_steps = args.max_steps or args.epochs * steps_per_epoch
@@ -342,21 +331,19 @@ def main() -> None:
                     lr = lr_at(step, total_steps, warmup_steps, args.lr, args.min_lr_factor)
                     optimizer.set_lr(lr)
                     tt_x, tt_y = devices.to_device(patches, yb)
-                    logits, loss = train_step(model, optimizer, devices, params, tt_x, tt_y, args.clip_grad_norm)
+                    logits, _ = train_step(model, optimizer, devices, params, tt_x, tt_y, args.clip_grad_norm)
                     step += 1
 
                     if step % args.log_every == 0 or step == 1:
                         loss_val = host_cross_entropy(host_logits(devices, logits, config), yb)
-                        device_loss = float(devices.to_numpy(loss).mean())  # mean of per-device means
-                        # after the reads above, which wait for the device; step 1 includes compilation
+                        # after the read above, which wait for the device; step 1 includes compilation
                         ips = (step - last_log_step) * global_batch / (time.time() - t0) if step > 1 else 0.0
                         t0, last_log_step = time.time(), step
                         print(
-                            f"step {step:6d}  epoch {epoch}  lr {lr:.2e}  loss {loss_val:.4f} "
-                            f"(device bf16 {device_loss:.4f})  {ips:7.1f} img/s",
+                            f"step {step:6d}  epoch {epoch}  lr {lr:.2e}  loss {loss_val:.4f}  {ips:7.1f} img/s",
                             flush=True,
                         )
-                        row = {"train/loss": loss_val, "train/loss_device_bf16": device_loss, "train/lr": lr}
+                        row = {"train/loss": loss_val, "train/lr": lr}
                         log(row | ({"train/img_per_s": ips} if step > 1 else {}))
                     ctx.reset_graph()
 
