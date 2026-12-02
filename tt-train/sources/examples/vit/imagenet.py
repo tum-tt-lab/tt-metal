@@ -23,6 +23,8 @@ Data: the Hugging Face copy (``ILSVRC/imagenet-1k``, gated: accept the terms on 
 That is 6 files instead of 1.33M JPEGs (PROJECT and SCRATCH have file-count quotas). Download (~155 GB
 of Parquet) and pack once, with internet (prepare_imagenet.sbatch runs this on a compute node):
     python tt-train/sources/examples/vit/imagenet.py --hf-dir HF_DIR --data-dir DATA_DIR
+An existing `datasets.load_dataset("ILSVRC/imagenet-1k")` cache is packed without downloading: pass its
+version dir (.../ILSVRC___imagenet-1k/default/0.0.0/<hash>) as HF_DIR.
 """
 
 from __future__ import annotations
@@ -79,7 +81,9 @@ class ImageNet:
         self.labels = labels[self.rows]
         self.train_transform = transforms.Compose(
             [
-                transforms.RandomResizedCrop(self.IMAGE_SIZE, scale=(0.05, 1.0), interpolation=InterpolationMode.BILINEAR),
+                transforms.RandomResizedCrop(
+                    self.IMAGE_SIZE, scale=(0.05, 1.0), interpolation=InterpolationMode.BILINEAR
+                ),
                 transforms.RandomHorizontalFlip(),
                 # num_magnitude_bins=11: magnitude 10 is the strongest, like big_vision's _MAX_LEVEL = 10
                 transforms.RandAugment(num_ops=2, magnitude=10, num_magnitude_bins=11, fill=[128, 128, 128]),
@@ -120,13 +124,29 @@ def download(hf_dir: Path, workers: int) -> None:
     print(f"downloaded to {hf_dir} in {(time.time() - t) / 60:.1f} min", flush=True)
 
 
-def pack(hf_dir: Path, data_dir: Path, split: str) -> None:
-    """Rewrite one split's Parquet shards (row groups of ~750 images, no random access) as the packed files."""
+def find_shards(hf_dir: Path, split: str) -> list[Path]:
+    """One split's shards in hf_dir: the hub's Parquet files (data/<split>-*.parquet, from download()) or the
+    Arrow files of a `datasets.load_dataset` cache (<hf_dir>/*-<split>-*.arrow, hf_dir = the cache's version dir)."""
+    return sorted((hf_dir / "data").glob(f"{split}-*.parquet")) or sorted(hf_dir.glob(f"*-{split}-*.arrow"))
+
+
+def record_batches(shard: Path):
+    """The (image, label) record batches of one Parquet or Arrow (IPC stream) shard."""
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
-    shards = sorted((hf_dir / "data").glob(f"{split}-*.parquet"))
+    if shard.suffix == ".parquet":
+        yield from pq.ParquetFile(shard).iter_batches(columns=["image", "label"])
+    else:
+        with pa.memory_map(str(shard)) as source:
+            yield from pa.ipc.open_stream(source)
+
+
+def pack(hf_dir: Path, data_dir: Path, split: str) -> None:
+    """Rewrite one split's shards (Parquet or Arrow, no cheap random access by index) as the packed files."""
+    shards = find_shards(hf_dir, split)
     if not shards:
-        raise FileNotFoundError(f"no {split} shards in {hf_dir / 'data'}")
+        raise FileNotFoundError(f"no {split} shards in {hf_dir}")
     n_shards = int(shards[0].stem.rsplit("-of-", 1)[1])
     if len(shards) != n_shards:
         raise FileNotFoundError(f"{split}: {len(shards)} of {n_shards} shards present; download incomplete")
@@ -135,20 +155,20 @@ def pack(hf_dir: Path, data_dir: Path, split: str) -> None:
     offsets, labels, pos, t = [0], [], 0, time.time()
     with open(tmp, "wb") as f:
         for k, shard in enumerate(shards):
-            pf = pq.ParquetFile(shard)
-            for g in range(pf.num_row_groups):
-                tbl = pf.read_row_group(g, columns=["image", "label"])
-                for b in tbl.column("image").combine_chunks().field("bytes").to_pylist():
+            for batch in record_batches(shard):
+                for b in batch.column("image").field("bytes").to_pylist():
                     f.write(b)
                     pos += len(b)
                     offsets.append(pos)
-                labels.extend(tbl.column("label").to_pylist())
+                labels.extend(batch.column("label").to_pylist())
             if k % 20 == 0 or k == len(shards) - 1:
                 print(f"{split}: shard {k + 1}/{len(shards)}, {len(labels)} images, {pos / 1e9:.1f} GB, "
                       f"{pos / 1e6 / (time.time() - t):.0f} MB/s", flush=True)  # fmt: skip
     labels = np.asarray(labels, dtype=np.int16)
     if len(labels) != PACKED[split] or labels.min() < 0 or labels.max() > 999:
-        raise ValueError(f"{split}: {len(labels)} images (expected {PACKED[split]}), labels {labels.min()}..{labels.max()}")
+        raise ValueError(
+            f"{split}: {len(labels)} images (expected {PACKED[split]}), labels {labels.min()}..{labels.max()}"
+        )
     np.save(data_dir / f"{split}_offsets.npy", np.asarray(offsets, dtype=np.int64))
     np.save(data_dir / f"{split}_labels.npy", labels)
     os.replace(tmp, data_dir / f"{split}.bin")  # last, so a present .bin means the split is complete
@@ -159,7 +179,12 @@ if __name__ == "__main__":
     import argparse
 
     p = argparse.ArgumentParser(description="Download ImageNet-1k from the Hugging Face hub and pack it")
-    p.add_argument("--hf-dir", type=Path, required=True, help="Parquet download directory (can be deleted after)")
+    p.add_argument(
+        "--hf-dir",
+        type=Path,
+        required=True,
+        help="Parquet download dir (deletable after packing) or a datasets Arrow cache dir",
+    )
     p.add_argument("--data-dir", type=Path, default=default_data_dir(), help="packed output directory")
     p.add_argument("--workers", type=int, default=8, help="parallel downloads")
     args = p.parse_args()
@@ -167,6 +192,7 @@ if __name__ == "__main__":
     if not todo:
         print(f"already packed: {args.data_dir}")
     else:
-        download(args.hf_dir, args.workers)
+        if not all(find_shards(args.hf_dir, s) for s in todo):
+            download(args.hf_dir, args.workers)
         for split in todo:
             pack(args.hf_dir, args.data_dir, split)

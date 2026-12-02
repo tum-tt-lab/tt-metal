@@ -21,15 +21,23 @@ Design (chosen to keep every tensor tile friendly and avoid ops without autograd
 - Encoder blocks: pre-LN (MHA + 4x GELU MLP) with that non-causal mask. ``attention`` picks the
   fused SDPA kernel or the composite (matmul/softmax/matmul) version; ``use_composite_layernorm``
   does the same for LayerNorm. Both exist so optimised and unoptimised variants can be compared.
+- Encoder init (``encoder_init``): ``"normal"`` keeps NanoGPT's normal(0, 0.02) weights; ``"xavier"`` is
+  big_vision's xavier_uniform for the attention and MLP weights, with q, k and v each initialised as its own
+  E x E matrix (as big_vision's separate q/k/v projections), not as one fused E -> 3E matrix. Biases stay zero.
+- Key bias (``key_bias``): the k part of the fused qkv bias adds q.b_k to every logit of a query row, which the
+  softmax cancels, so its exact gradient is zero. Adam (no weight decay on biases) still moves it on rounding noise:
+  in a bf16 run it drifted to |b_k| ~ 70 per head, inflating the attention logits into the hundreds, where bf16
+  resolves them only to ~4, until block 0 blew up (epoch 54). ``key_bias=False`` holds it at zero (no function change).
 - Classifier: optional ``head="mlp"`` pre-logits Linear(E -> E) + tanh (big_vision ``rep_size``),
   then a zero-initialised Linear(E -> num_classes).
 
-``pool="gap", posemb="sincos2d", head="mlp", dropout=0`` is the "Better plain ViT baselines for
+``pool="gap", posemb="sincos2d", head="mlp", encoder_init="xavier", dropout=0`` is the "Better plain ViT baselines for
 ImageNet-1k" (Beyer et al. 2022) model (``--model vit-s/16`` in the ViT example).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -50,6 +58,7 @@ POOLS = ("cls", "gap")
 POSEMBS = ("learned", "sincos2d")
 HEADS = ("linear", "mlp")
 ATTENTIONS = ("fused", "composite")
+ENCODER_INITS = ("normal", "xavier")
 
 
 @dataclass
@@ -69,6 +78,8 @@ class ViTConfig:
     posemb: str = "learned"
     head: str = "linear"
     attention: str = "fused"
+    encoder_init: str = "normal"
+    key_bias: bool = True
 
     def __post_init__(self) -> None:
         if self.image_size % self.patch_size != 0:
@@ -80,6 +91,7 @@ class ViTConfig:
             ("posemb", POSEMBS),
             ("head", HEADS),
             ("attention", ATTENTIONS),
+            ("encoder_init", ENCODER_INITS),
         ):
             if getattr(self, name) not in allowed:
                 raise ValueError(f"{name}={getattr(self, name)!r}, expected one of {allowed}")
@@ -145,18 +157,35 @@ def posemb_sincos_2d(grid: int, dim: int, temperature: float = 10_000.0) -> np.n
 class ViTAttention(MultiHeadAttention):
     """NanoGPT MultiHeadAttention with a choice of SDPA implementation (no attention dropout)."""
 
-    def __init__(self, embedding_dim: int, num_heads: int, impl: str = "fused") -> None:
+    def __init__(self, embedding_dim: int, num_heads: int, impl: str = "fused", key_bias: bool = True) -> None:
         super().__init__(embedding_dim, num_heads, 0.0)
         self.impl = impl
+        self.qkv_bias_mask = None
+        if not key_bias:  # 1 on the q and v parts of the fused bias, 0 on the k part
+            mask = np.ones(self.qkv_linear.bias.tensor.shape(), dtype=np.float32)
+            mask[..., embedding_dim : 2 * embedding_dim] = 0.0
+            self.qkv_bias_mask = Buffer(ttml.autograd.Tensor.from_numpy(mask, ttnn.Layout.TILE, ttnn.DataType.FLOAT32))
+        self.stats = None  # a dict: the next forward records diagnostics (device tensors) into it
 
     def forward(self, x: ttml.autograd.Tensor, mask: Optional[ttml.autograd.Tensor] = None) -> ttml.autograd.Tensor:
         qkv = self.qkv_linear(x)
         query, key, value = ttml.ops.multi_head_utils.heads_creation(qkv, self.num_heads)
+        if self.stats is not None:
+            self.stats["attn_logit_absmax"] = attention_logit_absmax(query, key, mask)
         if self.impl == "composite":
             attn = ttml.ops.attention.scaled_dot_product_attention_composite(query, key, value, mask)
         else:
             attn = ttml.ops.attention.scaled_dot_product_attention(query, key, value, mask)
         return self.out_linear(ttml.ops.multi_head_utils.heads_fusion(attn))
+
+    def zero_key_bias(self) -> None:
+        """With key_bias=False: set the k part of the qkv bias to zero (after every optimizer step and checkpoint load)."""
+        if self.qkv_bias_mask is not None:
+            bias = self.qkv_linear.bias.tensor
+            masked = ttnn.multiply(
+                bias.get_value(ttml.autograd.PreferredPrecision.NATIVE), self.qkv_bias_mask.tensor.get_value()
+            )
+            bias.assign(ttml.autograd.Tensor(masked, False))
 
 
 class EncoderBlock(AbstractModuleBase):
@@ -166,13 +195,21 @@ class EncoderBlock(AbstractModuleBase):
         super().__init__()
         E = config.embedding_dim
         self.ln1 = LayerNorm(E, True, config.use_composite_layernorm)
-        self.attention = ViTAttention(E, config.num_heads, config.attention)
+        self.attention = ViTAttention(E, config.num_heads, config.attention, config.key_bias)
         self.ln2 = LayerNorm(E, True, config.use_composite_layernorm)
         self.mlp = GPTMLP(E, config.dropout)
+        if config.encoder_init == "xavier":
+            for linear in (self.attention.out_linear, self.mlp.fc1, self.mlp.fc2):
+                ttml.init.xavier_uniform_(linear.weight)
+            bound = math.sqrt(6.0 / (E + E))  # xavier_uniform of each E x E block of the fused qkv weight
+            ttml.init.uniform_(self.attention.qkv_linear.weight, -bound, bound)
 
     def forward(self, x: ttml.autograd.Tensor, mask: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
         x = ttml.ops.binary.add(self.attention(self.ln1(x), mask), x)
-        return ttml.ops.binary.add(self.mlp(self.ln2(x)), x)
+        x = ttml.ops.binary.add(self.mlp(self.ln2(x)), x)
+        if self.attention.stats is not None:
+            self.attention.stats["resid_absmax"] = row_absmax(x.get_value())
+        return x
 
 
 class ViT(AbstractModuleBase):
@@ -193,9 +230,12 @@ class ViT(AbstractModuleBase):
             table = np.zeros((1, 1, S, E), dtype=np.float32)
             r0 = config.first_patch_row
             table[0, 0, r0 : r0 + config.num_patches] = posemb_sincos_2d(config.grid_size, E)
-            self.posemb_sincos = Buffer(ttml.autograd.Tensor.from_numpy(table, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16))
+            self.posemb_sincos = Buffer(
+                ttml.autograd.Tensor.from_numpy(table, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+            )
         self.blocks = ModuleList([EncoderBlock(config) for _ in range(config.num_blocks)])
         self.ln_f = LayerNorm(E, True, config.use_composite_layernorm)
+        self.pre_logits_value = None  # the last forward's tanh pre-logits output (device tensor), for diagnostics
         if config.head == "mlp":
             self.pre_logits = LinearLayer(
                 E, E, True, weight_init=ttml.init.normal(0.0, E**-0.5), bias_init=ttml.init.zeros()
@@ -213,6 +253,10 @@ class ViT(AbstractModuleBase):
             w[0, 0, : config.num_patches] = 1.0 / config.num_patches
             self.gap_weights = Buffer(ttml.autograd.Tensor.from_numpy(w, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16))
 
+    def zero_key_biases(self) -> None:
+        for block in self.blocks:
+            block.attention.zero_key_bias()
+
     def forward(self, patches: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
         x = self.patch_embed(patches)  # (B, 1, S, E)
         if self.config.posemb == "learned":
@@ -228,11 +272,33 @@ class ViT(AbstractModuleBase):
             x = mean_tokens(self.ln_f(x), self.gap_weights.tensor.get_value())  # (B, 1, 1, E)
         if self.config.head == "mlp":
             x = tanh(self.pre_logits(x))
+            self.pre_logits_value = x.get_value()
         return self.head(x)  # (B, 1, 1, num_classes)
+
+
+def row_absmax(t: ttnn.Tensor) -> ttnn.Tensor:
+    """(..., S, N) -> (..., S, 1): max |t| of each row."""
+    return ttnn.max(ttnn.abs(t), dim=-1, keepdim=True)
+
+
+def attention_logit_absmax(query: ttml.autograd.Tensor, key: ttml.autograd.Tensor, mask) -> ttnn.Tensor:
+    """(B, H, S, 1) max |q.k| / sqrt(d) of each query row over the unmasked keys: the softmax inputs."""
+    q, k = query.get_value(), key.get_value()
+    logits = ttnn.matmul(q, k, transpose_b=True)
+    logits = ttnn.multiply(logits, q.shape[-1] ** -0.5)
+    if mask is not None:
+        logits = ttnn.multiply(logits, mask.get_value())  # masked keys -> 0, which never exceeds the max |logit|
+    return row_absmax(logits)
+
+
+def set_recording(model: ViT, on: bool) -> None:
+    """With on, the next forward records per-block diagnostics into block.attention.stats (device tensors)."""
+    for block in model.blocks:
+        block.attention.stats = {} if on else None
 
 
 def create_vit(config: ViTConfig) -> ViT:
     return ViT(config)
 
 
-__all__ = ["ViT", "ViTConfig", "create_vit", "patchify", "posemb_sincos_2d", "select_first_token"]
+__all__ = ["ViT", "ViTConfig", "create_vit", "patchify", "posemb_sincos_2d", "select_first_token", "set_recording"]
