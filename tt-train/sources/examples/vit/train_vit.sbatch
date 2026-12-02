@@ -10,8 +10,8 @@
 #   mkdir -p $TT_BASE/logs && sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/train_vit.sbatch
 # Smoke test:  ARGS="--max-steps 50 --eval-batches 2" sbatch -t 00:15:00 -o ... <this file>
 # The run lives in $TT_BASE/runs/$RUN_NAME (default vit-<job id>) and checkpoints there after every
-# epoch. A job with the RUN_NAME of an earlier one resumes from its checkpoint, so a run longer than
-# the time limit is a chain of jobs:  RUN_NAME=x sbatch --dependency=afterany:<job id> ... <this file>
+# epoch (ckpt.bin; each epoch is also kept as ckpt-epochNNN.bin). A job with the RUN_NAME of an earlier
+# one resumes from ckpt.bin, so a run longer than the time limit is a chain of jobs:  RUN_NAME=x sbatch --dependency=afterany:<job id> ... <this file>
 # ViT-S/16 on ImageNet (Beyer et al. 2022): see the README for ARGS; JPEG decoding needs CPUs (-c 8).
 # DDP on N chips (weak scaling: --batch-size stays per chip, global batch = N x it):
 #   NDEV=4 sbatch --gres=gpu:4 -o ... <this file>

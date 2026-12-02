@@ -10,6 +10,7 @@
 # imagenet.py. Needs `hf auth login` once (token in $HF_HOME) and the dataset terms accepted at
 # https://huggingface.co/datasets/ILSVRC/imagenet-1k. No chips needed; compute nodes reach the hub.
 #   sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/prepare_imagenet.sbatch
+# HF_DIR=<datasets Arrow cache version dir> packs an existing load_dataset cache instead of downloading.
 # Output: $IMAGENET_ROOT/hf (Parquet, can be deleted afterwards) and $IMAGENET_ROOT/packed, the
 # default --data-dir of imagenet.py. The ImageNet terms forbid giving others access: everything is
 # created owner-only (umask 077). Open it to teammates who accepted the terms themselves.
@@ -18,6 +19,6 @@ source jureca/env.sh
 umask 077
 IMAGENET_ROOT=${IMAGENET_ROOT:-$TT_BASE/datasets/imagenet-1k}
 echo "host: $(hostname)  root: $IMAGENET_ROOT"
-python -u tt-train/sources/examples/vit/imagenet.py --hf-dir "$IMAGENET_ROOT/hf" --data-dir "$IMAGENET_ROOT/packed" \
+python -u tt-train/sources/examples/vit/imagenet.py --hf-dir "${HF_DIR:-$IMAGENET_ROOT/hf}" --data-dir "$IMAGENET_ROOT/packed" \
     --workers "${SLURM_CPUS_PER_TASK:-8}"
 ls -la "$IMAGENET_ROOT/packed"

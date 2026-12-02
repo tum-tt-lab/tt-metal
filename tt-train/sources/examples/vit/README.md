@@ -27,7 +27,8 @@ module docstring):
 
 `--model vit-s/16`: ViT-S/16 (dim 384, 12 blocks, 6 heads, ~22M params) with the `ViTConfig` options of
 Beyer et al.: global average pooling (`pool="gap"`, no [CLS] token), fixed 2D sin-cos position embedding
-(`posemb="sincos2d"`), tanh pre-logits layer (`head="mlp"`), no dropout. At 224px its 196 tokens are
+(`posemb="sincos2d"`), tanh pre-logits layer (`head="mlp"`), xavier_uniform attention/MLP weights
+(`encoder_init="xavier"`, q/k/v as separate E x E matrices), no dropout. At 224px its 196 tokens are
 padded to 224. `attention="composite"` and `use_composite_layernorm` select unfused kernels, to compare
 optimised and unoptimised variants.
 
@@ -114,8 +115,11 @@ held out) and `val`. Known differences from big_vision:
 
 - weight decay is `--weight-decay 0.1` because ttml AdamW multiplies it by lr (big_vision `wd=1e-4` is not)
 - torchvision RandAugment, not big_vision's TF op set (same strength scale: 10 = maximum)
-- ttml initialisers (normal 0.02) instead of big_vision's (lecun normal / xavier uniform)
-- bf16 activations and parameters; big_vision keeps fp32 params with a bf16 Adam first moment
+- patch embedding initialised normal(0, 0.02); big_vision uses flax's Conv default (encoder weights match:
+  xavier_uniform, pre-logits lecun normal, zero head)
+- bf16 activations; fp32 parameters and fp32 Adam moments (`--master-dtype float32`, the default); big_vision keeps
+  the first moment in bf16. With `--master-dtype bfloat16` weight decay, beta2 decay and late small updates are lost
+  to rounding (e.g. LayerNorm gammas never leave 1.0).
 - mixup draws one mix per micro-batch (all devices together); big_vision draws one per device batch
 
 Speed (jrc0950, one epoch = 1238 steps, earlier version of this pipeline): 39 min on 1 chip (544
