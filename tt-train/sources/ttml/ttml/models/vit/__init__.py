@@ -8,6 +8,9 @@ Design (chosen to keep every tensor tile friendly and avoid ops without autograd
 
 - Patch embedding = host-side patchify + LinearLayer(C*P*P -> E). This is the same math as the
   stride-P conv in the paper. The input is prepared by :func:`patchify`.
+- Input: raw pixel values (0..255) as float32, e.g. a uint8 batch typecast on the device (4x fewer bytes over PCIe
+  than float32, and the host does no float work). The model normalizes them in float32 with ``pixel_mean`` /
+  ``pixel_std``, pads the token rows and casts to bf16 (:meth:`ViT.input_tokens`).
 - Pooling (``pool``):
     - ``"cls"``: token row 0 of the input is all zeros, so after the patch Linear it equals
       ``bias + pos[0]``, a free learnable vector, the same as ``cls + pos[0]`` in the paper.
@@ -80,6 +83,9 @@ class ViTConfig:
     attention: str = "fused"
     encoder_init: str = "normal"
     key_bias: bool = True
+    # per-channel input normalization, in [0, 1] pixel units: (pixel / 255 - mean) / std
+    pixel_mean: tuple[float, ...] = (0.5, 0.5, 0.5)
+    pixel_std: tuple[float, ...] = (0.5, 0.5, 0.5)
 
     def __post_init__(self) -> None:
         if self.image_size % self.patch_size != 0:
@@ -100,6 +106,8 @@ class ViTConfig:
             raise ValueError("posemb='sincos2d' needs pool='gap'")
         if self.posemb == "sincos2d" and self.embedding_dim % 4 != 0:
             raise ValueError(f"sincos2d needs embedding_dim divisible by 4, got {self.embedding_dim}")
+        if not len(self.pixel_mean) == len(self.pixel_std) == self.in_channels:
+            raise ValueError(f"pixel_mean and pixel_std need {self.in_channels} (in_channels) values each")
 
     @property
     def grid_size(self) -> int:
@@ -129,19 +137,17 @@ class ViTConfig:
 
 
 def patchify(images: np.ndarray, config: ViTConfig) -> np.ndarray:
-    """(B, C, H, W) float images -> (B, 1, padded_seq_len, patch_dim) model input.
+    """(B, C, H, W) images -> (B, 1, seq_len, patch_dim) pixel patches of the same dtype (e.g. uint8).
 
-    With pool='cls', row 0 is the zero [CLS] slot. The patch rows hold the flattened patches
-    (C, P, P order, like a conv weight) in row-major grid order; the remaining padding rows are zero.
+    With pool='cls', row 0 is the zero [CLS] slot. The other rows hold the flattened patches (C, P, P
+    order, like a conv weight) in row-major grid order. The model pads the rows to padded_seq_len.
     """
     B, C, H, W = images.shape
     P = config.patch_size
     g = H // P
-    patches = images.reshape(B, C, g, P, g, P).transpose(0, 2, 4, 1, 3, 5).reshape(B, g * g, C * P * P)
-    out = np.zeros((B, 1, config.padded_seq_len, config.patch_dim), dtype=np.float32)
+    patches = images.reshape(B, C, g, P, g, P).transpose(0, 2, 4, 1, 3, 5).reshape(B, 1, g * g, C * P * P)
     r0 = config.first_patch_row
-    out[:, 0, r0 : r0 + g * g, :] = patches
-    return out
+    return np.concatenate([np.zeros((B, 1, r0, C * P * P), images.dtype), patches], axis=2) if r0 else patches
 
 
 def posemb_sincos_2d(grid: int, dim: int, temperature: float = 10_000.0) -> np.ndarray:
@@ -213,7 +219,8 @@ class EncoderBlock(AbstractModuleBase):
 
 
 class ViT(AbstractModuleBase):
-    """Vision Transformer classifier. Input from :func:`patchify`, output logits (B, 1, 1, num_classes)."""
+    """Vision Transformer classifier. Input: :func:`patchify` pixel patches as float32 (see :meth:`input_tokens`),
+    output logits (B, 1, 1, num_classes)."""
 
     def __init__(self, config: ViTConfig) -> None:
         super().__init__()
@@ -221,6 +228,16 @@ class ViT(AbstractModuleBase):
         E = config.embedding_dim
         S = config.padded_seq_len
 
+        # Input normalization x * scale + shift per patch_dim column (channel-major); the shift is 0 on the [CLS] row,
+        # which stays zero.
+        P2 = config.patch_size**2
+        scale = np.repeat(1.0 / (255.0 * np.asarray(config.pixel_std)), P2).reshape(1, 1, 1, -1)
+        shift = np.zeros((1, 1, config.seq_len, config.patch_dim))
+        shift[:, :, config.first_patch_row :] = np.repeat(-np.asarray(config.pixel_mean) / config.pixel_std, P2)
+        self.input_scale, self.input_shift = (
+            Buffer(ttml.autograd.Tensor.from_numpy(a.astype(np.float32), ttnn.Layout.TILE, ttnn.DataType.FLOAT32))
+            for a in (scale, shift)
+        )
         self.patch_embed = LinearLayer(
             config.patch_dim, E, True, weight_init=ttml.init.normal(0.0, 0.02), bias_init=ttml.init.zeros()
         )
@@ -257,8 +274,20 @@ class ViT(AbstractModuleBase):
         for block in self.blocks:
             block.attention.zero_key_bias()
 
-    def forward(self, patches: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
-        x = self.patch_embed(patches)  # (B, 1, S, E)
+    def input_tokens(self, pixels: ttml.autograd.Tensor) -> ttnn.Tensor:
+        """(B, 1, seq_len, patch_dim) float32 pixel values (0..255) -> normalized bf16 model input
+        (B, 1, padded_seq_len, patch_dim).
+
+        Normalizes in float32 and rounds once to bf16, like a host-side float32 normalization; padding rows are zero.
+        """
+        native = ttml.autograd.PreferredPrecision.NATIVE  # float32; the default get_value() is the bf16 view
+        x, scale, shift = (t.get_value(native) for t in (pixels, self.input_scale.tensor, self.input_shift.tensor))
+        x = ttnn.add(ttnn.multiply(x, scale), shift)
+        x = ttnn.pad(x, [(0, 0), (0, 0), (0, self.config.padded_seq_len - self.config.seq_len), (0, 0)], 0.0)
+        return ttnn.typecast(x, ttnn.DataType.BFLOAT16)
+
+    def forward(self, pixels: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        x = self.patch_embed(ttml.autograd.Tensor(self.input_tokens(pixels), False))  # (B, 1, S, E)
         if self.config.posemb == "learned":
             x = self.pos_emb(x)  # + pos (incl. [CLS] at row 0), dropout
         else:

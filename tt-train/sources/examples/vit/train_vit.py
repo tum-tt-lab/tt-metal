@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import torch
 import ttnn
 import ttml
 from ttml.checkpointing import load_checkpoint, save_checkpoint
@@ -86,7 +87,8 @@ def parse_args() -> argparse.Namespace:
         "--loader-workers",
         type=int,
         default=4,
-        help="host processes that load, augment and patchify upcoming batches while the device trains (0: inline)",
+        help="host processes that load, augment and patchify (uint8) upcoming batches while the device trains "
+        "(0: inline)",
     )
     t.add_argument("--seed", type=int, default=42)
     o = p.add_argument_group("eval / logging / checkpoints")
@@ -138,6 +140,9 @@ class Devices:
     N devices: a 1xN mesh with DDP; batch tensors are sharded along dim 0 (mapper) and outputs are
     concatenated back along dim 0 (composer). Tensors created without a mapper (parameters, the
     attention mask) are replicated on every device.
+
+    Mixup runs on the device(s), after the upload: each image is mixed with its predecessor on the same
+    device (the first with the last), so it needs no data from other devices; mix_partners gives their labels.
     """
 
     DP_AXIS = 1  # mesh (1, N): the data-parallel axis
@@ -159,11 +164,27 @@ class Devices:
     def close(self) -> None:
         ttml.close_device_mesh()  # closes the device (and fabric) in both modes
 
-    def to_device(self, patches: np.ndarray, y: np.ndarray):
-        """Host batch (data.Batch inputs, labels) -> (patches, labels) on device; with N devices each gets len / N."""
-        assert len(patches) % self.n == 0, f"batch {len(patches)} not divisible by {self.n} devices"
-        tt_x = ttml.autograd.Tensor.from_numpy(patches, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, self.mapper)
-        return tt_x, self.labels(y)
+    def to_device(self, pixels: np.ndarray, y: np.ndarray, lam: float = 1.0):
+        """Host batch (data.Batch inputs: uint8 pixel patches, labels) -> (float32 pixels, labels) on device, the
+        pixels mixed with weight lam if lam < 1. With N devices each gets len / N."""
+        assert len(pixels) % self.n == 0, f"batch {len(pixels)} not divisible by {self.n} devices"
+        device = self.ctx.get_device()
+        # uint8 crosses PCIe (a quarter of float32); the typecast must come before tilize, which rejects uint8.
+        x = ttnn.from_torch(torch.from_numpy(pixels), dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=device, mesh_mapper=self.mapper)  # fmt: skip
+        x = ttnn.to_layout(ttnn.typecast(x, ttnn.DataType.FLOAT32), ttnn.TILE_LAYOUT)
+        if lam < 1.0:
+            shape = list(x.shape)  # per device
+            b = shape[0]
+            rolled = ttnn.concat(
+                [ttnn.slice(x, [b - 1, 0, 0, 0], shape), ttnn.slice(x, [0, 0, 0, 0], [b - 1, *shape[1:]])], dim=0
+            )
+            x = ttnn.add(ttnn.multiply(x, lam), ttnn.multiply(rolled, 1.0 - lam))
+        return ttml.autograd.Tensor(x, False), self.labels(y)
+
+    def mix_partners(self, y: np.ndarray) -> np.ndarray:
+        """The labels of the images to_device mixes into each image of y: its predecessor on the same device."""
+        return np.roll(y.reshape(self.n, -1), 1, axis=1).reshape(-1)
 
     def labels(self, y: np.ndarray) -> ttml.autograd.Tensor:
         return ttml.autograd.Tensor.from_numpy(
@@ -206,10 +227,12 @@ def host_logits(devices: Devices, logits: ttml.autograd.Tensor, config: ViTConfi
     return devices.to_numpy(logits).astype(np.float32).reshape(-1, config.num_classes)
 
 
-def host_loss(logits: np.ndarray, b: data.Batch) -> float:
+def host_loss(devices: Devices, logits: np.ndarray, b: data.Batch) -> float:
     """The training loss of a batch, mixup included."""
     loss = host_cross_entropy(logits, b.labels)
-    return loss if b.lam == 1.0 else b.lam * loss + (1.0 - b.lam) * host_cross_entropy(logits, b.mix_labels)
+    if b.lam == 1.0:
+        return loss
+    return b.lam * loss + (1.0 - b.lam) * host_cross_entropy(logits, devices.mix_partners(b.labels))
 
 
 def host_cross_entropy(logits: np.ndarray, y: np.ndarray) -> float:
@@ -240,19 +263,19 @@ def train_step(
     average, clipping, update. Returns the last micro-batch's (logits, loss) and the global gradient norm
     before clipping (a device tensor; None without clipping).
 
-    With mixup the loss is lam * CE(labels) + (1 - lam) * CE(mix_labels). The caller sets the learning rate
-    before and calls ctx.reset_graph() once it has read the outputs. inspect_grads(params) runs on the
-    averaged gradients before clipping.
+    With mixup the loss is lam * CE(labels) + (1 - lam) * CE(devices.mix_partners(labels)). The caller sets the
+    learning rate before and calls ctx.reset_graph() once it has read the outputs. inspect_grads(params) runs on
+    the averaged gradients before clipping.
     """
     optimizer.zero_grad()
     for i, b in enumerate(batches):
         if i > 0:
             devices.ctx.reset_graph()  # the previous micro-batch's graph; its gradients stay in the parameters
-        tt_x, tt_y = devices.to_device(b.inputs, b.labels)
+        tt_x, tt_y = devices.to_device(b.inputs, b.labels, b.lam)
         logits = model(tt_x)
         loss = ttml.ops.loss.cross_entropy_loss(logits, tt_y, ttml.ops.ReduceType.MEAN)
         if b.lam < 1.0:
-            tt_y_mix = devices.labels(b.mix_labels)
+            tt_y_mix = devices.labels(devices.mix_partners(b.labels))
             loss_mix = ttml.ops.loss.cross_entropy_loss(logits, tt_y_mix, ttml.ops.ReduceType.MEAN)
             loss = loss * b.lam + loss_mix * (1.0 - b.lam)
         (loss * (1.0 / len(batches)) if len(batches) > 1 else loss).backward(False)
@@ -349,7 +372,8 @@ def main() -> None:
     eval_sets = {split: dataset_cls(split, args.data_dir) for split in eval_splits}
     print(f"{args.dataset}: " + ", ".join(f"{s} {len(d)}" for s, d in {train_split: train_set, **eval_sets}.items()))
     model_args = MODELS[args.model] | ({} if args.dropout is None else {"dropout": args.dropout})
-    config = ViTConfig(image_size=dataset_cls.IMAGE_SIZE, num_classes=dataset_cls.NUM_CLASSES, **model_args)
+    config = ViTConfig(image_size=dataset_cls.IMAGE_SIZE, num_classes=dataset_cls.NUM_CLASSES,
+                       pixel_mean=dataset_cls.MEAN, pixel_std=dataset_cls.STD, **model_args)  # fmt: skip
 
     # Before the devices open (see data.Loader).
     loader = functools.partial(data.Loader, batch_size=micro_batch, prepare=functools.partial(patchify, config=config),
@@ -453,7 +477,7 @@ def main() -> None:
 
                     if step % args.log_every == 0 or step == first_step + 1:
                         logits_np = host_logits(devices, logits, config)
-                        loss_val = host_loss(logits_np, batches[-1])
+                        loss_val = host_loss(devices, logits_np, batches[-1])
                         row = {"train/loss": loss_val, "train/lr": lr,
                                "train/logit_absmax": float(np.abs(logits_np).max())}  # fmt: skip
                         if grad_norm is not None:  # replicated on every device

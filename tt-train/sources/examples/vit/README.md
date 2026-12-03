@@ -8,7 +8,7 @@ several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 Im
 |---|---|
 | `ttml/models/vit/` (in `sources/ttml/`) | `ViT`, `ViTConfig`, `patchify`, autograd ops |
 | `train_vit.py` | training loop: AdamW, warmup + cosine LR, grad clipping, gradient accumulation, mixup, eval each epoch, checkpoints, DDP |
-| `data.py` | batch loading shared by the datasets: worker processes load, augment, normalize and patchify |
+| `data.py` | batch loading shared by the datasets: worker processes load, augment and patchify (uint8) |
 | `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
 | `imagenet.py` | ImageNet-1k (packed), minival split, the paper's augmentation; run it directly to download and pack |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips); logs to CSV and offline wandb |
@@ -20,6 +20,8 @@ several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 Im
 module docstring):
 
 - **Patch embedding**: host-side `patchify` + `LinearLayer(48 -> dim)`, the same as a stride-4 conv.
+- **Input**: uint8 pixel patches; the device casts them to fp32, applies mixup, normalizes (dataset mean/std,
+  `ViTConfig.pixel_mean`/`pixel_std`), pads the token rows and rounds once to bf16 (`ViT.input_tokens`).
 - **[CLS]**: input row 0 is zero, so after the patch Linear it is `bias + pos[0]`, a learnable vector.
 - **Padding**: 65 tokens are padded to 96 (multiple of 32); a key mask hides the padding in SDPA.
 - **Encoder**: pre-LN blocks (MHA + 4x GELU MLP), non-causal mask. **Head**: token 0 -> LayerNorm -> Linear (zero-init).
@@ -64,7 +66,11 @@ training flags. Every split other than the training split is evaluated after eac
   collective each (~13 instead of ~150 per-parameter all-reduces); the result matches per-parameter
   sync up to one bf16 rounding step in a few elements.
 - Host data prep (augment + patchify) runs in `--loader-workers` processes ahead of the device; at 8
-  chips the 1024-image global batch would otherwise make the host the bottleneck.
+  chips the 1024-image global batch would otherwise make the host the bottleneck. Batches stay uint8 up to the
+  device: float work (normalization, mixup) on the host cost ~1.6 ms/img, and the main process spent ~460 ms per
+  1024-image step converting an fp32 batch to bf16 for the upload (78 ms for the uint8 batch).
+- Mixup pairs each image with its predecessor on the same device (the device batch rolled by one), so it needs
+  no cross-device traffic.
 - Learning rate and warmup are **not** rescaled automatically: the global batch grows with N, so
   steps per epoch shrink by N (warmup is in epochs, so it shrinks too). Tune `--lr` for large N.
 
@@ -118,7 +124,8 @@ held out) and `val`. Known differences from big_vision:
 - bf16 activations; fp32 parameters and fp32 Adam moments (`--master-dtype float32`, the default); big_vision keeps
   the first moment in bf16. With `--master-dtype bfloat16` weight decay, beta2 decay and late small updates are lost
   to rounding (e.g. LayerNorm gammas never leave 1.0).
-- mixup draws one mix per micro-batch (all devices together); big_vision draws one per device batch
+- mixup draws one weight per micro-batch (all devices together); big_vision draws one per device batch. Each
+  image is mixed with its neighbour in its device's batch (big_vision also rolls the batch by one).
 
 Speed (jrc0950, one epoch = 1238 steps, earlier version of this pipeline): 39 min on 1 chip (544
 img/s), 12.7 min on 8 chips (1716 img/s). The 8-chip run is CPU-bound at `-c 8`: `train/data_wait`
