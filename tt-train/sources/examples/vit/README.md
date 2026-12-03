@@ -12,7 +12,6 @@ several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 Im
 | `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
 | `imagenet.py` | ImageNet-1k (packed), minival split, the paper's augmentation; run it directly to download and pack |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips); logs to CSV and offline wandb |
-| `prepare_imagenet.sbatch` | JURECA job that runs `imagenet.py` (download ~155 GB, pack; no chips) |
 
 ## Model
 
@@ -93,8 +92,7 @@ when the node is less busy.
 ## ImageNet-1k: ViT-S/16 baseline (Beyer et al. 2022)
 
 ```bash
-# once (needs `hf auth login` and the accepted terms of ILSVRC/imagenet-1k; ~155 GB, no chips):
-sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/prepare_imagenet.sbatch
+# data: the group's packed copy ($IMAGENET_DIR from jureca/env.sh; elsewhere see imagenet.py to pack one)
 # the recipe, global batch 1024 (128 per chip and micro-batch):
 RECIPE="--dataset imagenet --model vit-s/16 --epochs 90 --lr 1e-3 --warmup-steps 10000 --min-lr-factor 0 \
   --weight-decay 0.1 --mixup 0.2 --loader-workers 7 --log-every 50"
