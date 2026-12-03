@@ -127,6 +127,13 @@ held out) and `val`. Known differences from big_vision:
 - mixup draws one weight per micro-batch (all devices together); big_vision draws one per device batch. Each
   image is mixed with its neighbour in its device's batch (big_vision also rolls the batch by one).
 
-Speed (jrc0950, one epoch = 1238 steps, earlier version of this pipeline): 39 min on 1 chip (544
-img/s), 12.7 min on 8 chips (1716 img/s). The 8-chip run is CPU-bound at `-c 8`: `train/data_wait`
-was ~23%.
+Speed (jrc0950, one epoch = 1238 steps, 8 chips, `-c 8`, `--loader-workers 14`):
+
+| input pipeline | img/s | 90 epochs |
+|---|---|---|
+| fp32 batches, one read at a time (earlier versions) | ~1400-1700 | ~19-22 h |
+| uint8 batches, device normalize/mixup, concurrent reads (2026-12-03, 400-step run) | ~3100 | ~10 h |
+
+The loader still sets the pace (`train/data_wait` ~35%; steps without waiting run at ~3900 img/s). Random reads
+from GPFS scratch take ~8 ms each, so each worker reads its batch with `READ_THREADS` concurrent preads
+(`imagenet.py`). 1 chip (earlier pipeline, device-bound): 39 min per epoch, 544 img/s.

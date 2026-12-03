@@ -33,6 +33,7 @@ from __future__ import annotations
 import io
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +46,9 @@ REPO = "ILSVRC/imagenet-1k"
 PACKED = {"train": 1_281_167, "validation": 50_000}  # packed split -> images
 MINIVAL_FRACTION = 0.01
 SPLIT_SEED = 0
+# Concurrent reads per (worker) process. A random read on JURECA's GPFS scratch takes ~8 ms (p99 ~35 ms), 4x a
+# decode: read one at a time, a worker would wait on I/O most of the time.
+READ_THREADS = 16
 
 
 def default_data_dir() -> Path:
@@ -94,17 +98,19 @@ class ImageNet:
         self.eval_transform = transforms.Compose(
             [transforms.Resize(256, interpolation=InterpolationMode.BILINEAR), transforms.CenterCrop(self.IMAGE_SIZE)]
         )
-        self._fd, self._pid = None, None
+        self._fd, self._pool, self._pid = None, None, None
 
     def __len__(self) -> int:
         return len(self.rows)
 
-    def _image(self, row: int) -> Image.Image:
-        """One pread per image; the file is opened once per (worker) process."""
+    def _read(self, rows: np.ndarray) -> list[bytes]:
+        """The JPEG bytes of rows, READ_THREADS preads at a time; file and threads are opened once per (worker)
+        process."""
         if self._pid != os.getpid():
             self._fd, self._pid = os.open(self.path, os.O_RDONLY), os.getpid()
-        start, end = int(self.offsets[row]), int(self.offsets[row + 1])
-        return Image.open(io.BytesIO(os.pread(self._fd, end - start, start))).convert("RGB")
+            self._pool = ThreadPoolExecutor(READ_THREADS)
+        spans = [(int(self.offsets[r]), int(self.offsets[r + 1])) for r in rows]
+        return list(self._pool.map(lambda span: os.pread(self._fd, span[1] - span[0], span[0]), spans))
 
     def load(self, indices: np.ndarray, rng: np.random.Generator | None) -> tuple[np.ndarray, np.ndarray]:
         if rng is None:
@@ -112,7 +118,10 @@ class ImageNet:
         else:
             transform = self.train_transform
             torch.manual_seed(int(rng.integers(2**63)))  # torchvision draws from torch's global RNG
-        images = [np.asarray(transform(self._image(self.rows[i]))).transpose(2, 0, 1) for i in indices]
+        images = [
+            np.asarray(transform(Image.open(io.BytesIO(jpeg)).convert("RGB"))).transpose(2, 0, 1)
+            for jpeg in self._read(self.rows[indices])
+        ]
         return np.stack(images), self.labels[indices]
 
 
