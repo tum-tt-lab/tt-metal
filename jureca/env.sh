@@ -28,6 +28,8 @@ export UV_LINK_MODE=copy                      # cache and venv are on different 
 export PIP_CACHE_DIR=$TT_CACHE/pip
 export HF_HOME=$TT_CACHE/huggingface
 export TORCH_HOME=$TT_CACHE/torch
+# Packed ImageNet-1k shared by the whole group (read by tt-train/sources/examples/vit/imagenet.py)
+export IMAGENET_DIR=${IMAGENET_DIR:-/p/scratch/training2661/jbara2/datasets/imagenet-1k/packed}
 export TT_METAL_CACHE=$TT_CACHE/tt-metal-cache
 export WANDB_CACHE_DIR=$TT_CACHE/wandb       # wandb defaults to ~/.cache, ~/.local/share
 export WANDB_DATA_DIR=$TT_CACHE/wandb

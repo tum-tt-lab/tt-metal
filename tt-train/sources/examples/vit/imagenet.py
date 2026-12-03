@@ -20,8 +20,9 @@ Data: the Hugging Face copy (``ILSVRC/imagenet-1k``, gated: accept the terms on 
     <data_dir>/<split>_offsets.npy  int64 (N + 1,): image i is bin[offsets[i]:offsets[i + 1]]
     <data_dir>/<split>_labels.npy   int16 (N,), the standard 0..999 class index
 
-That is 6 files instead of 1.33M JPEGs (PROJECT and SCRATCH have file-count quotas). Download (~155 GB
-of Parquet) and pack once, with internet (prepare_imagenet.sbatch runs this on a compute node):
+That is 6 files instead of 1.33M JPEGs (PROJECT and SCRATCH have file-count quotas). The default
+data dir is $IMAGENET_DIR (on JURECA, jureca/env.sh points it at the group's shared packed copy), else
+$TT_BASE/datasets/imagenet-1k/packed. Download (~155 GB of Parquet) and pack once, with internet:
     python tt-train/sources/examples/vit/imagenet.py --hf-dir HF_DIR --data-dir DATA_DIR
 An existing `datasets.load_dataset("ILSVRC/imagenet-1k")` cache is packed without downloading: pass its
 version dir (.../ILSVRC___imagenet-1k/default/0.0.0/<hash>) as HF_DIR.
@@ -47,6 +48,8 @@ SPLIT_SEED = 0
 
 
 def default_data_dir() -> Path:
+    if os.environ.get("IMAGENET_DIR"):
+        return Path(os.environ["IMAGENET_DIR"])
     return Path(os.environ.get("TT_BASE") or Path.home()) / "datasets" / "imagenet-1k" / "packed"
 
 
@@ -67,8 +70,7 @@ class ImageNet:
         self.path = data_dir / f"{packed}.bin"
         if not self.path.exists():
             raise FileNotFoundError(
-                f"ImageNet not found in {data_dir}. Download and pack it (see imagenet.py):\n"
-                f"  sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/prepare_imagenet.sbatch"
+                f"ImageNet not found in {data_dir}. Set IMAGENET_DIR or download and pack it (see imagenet.py)"
             )
         self.offsets = np.load(data_dir / f"{packed}_offsets.npy")
         labels = np.load(data_dir / f"{packed}_labels.npy").astype(np.int64)
