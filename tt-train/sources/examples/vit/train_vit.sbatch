@@ -18,9 +18,11 @@
 #   A 1xN mesh graph descriptor is written to the run dir and passed via TT_MESH_GRAPH_DESC_PATH;
 #   tt-metal places that Ethernet line on the assigned chips itself. If the chips Slurm hands out do
 #   not contain such a line (busy node), the job fails at device open -> resubmit later.
-# Remote data loading on CPU nodes: submit as a heterogeneous job whose second component is the CPU nodes, one
-# loader server per task (remote_loader.py; batches come over InfiniBand). The file name goes last:
-#   NDEV=8 sbatch --gres=gpu:8 -o ... : -p dc-cpu -N 1 --ntasks-per-node=8 -c 16 <this file>
+# Remote data loading on CPU nodes (the default for ImageNet): submit with submit_vit.sh, which makes this a
+# heterogeneous job whose second component is the CPU nodes, one loader server per task (remote_loader.py; batches
+# come over InfiniBand). Submitted with plain sbatch, the job loads on the Galaxy host. By hand (file name last, and
+# the CPU part needs its own -t, else dc-cpu's 1 h default ends the loaders):
+#   NDEV=8 sbatch --gres=gpu:8 -t T -o ... : -A training2661 -p dc-cpu -N 1 --ntasks-per-node=8 -c 16 -t T <this file>
 #   Several servers per node: one server process forwards only ~2000 img/s of fp32 ViT-S batches.
 #   LOADER_ARGS="--workers 24" sets server options (default: the node's hardware threads / servers per node).
 # wandb: offline in the job (no internet on compute nodes), upload later from a login node with

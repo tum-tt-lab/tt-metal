@@ -13,6 +13,7 @@ several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 Im
 | `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
 | `imagenet.py` | ImageNet-1k (packed), minival split, the paper's augmentation; run it directly to download and pack |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips, optionally with CPU nodes for loading); logs to CSV and offline wandb |
+| `submit_vit.sh` | submits `train_vit.sbatch` with remote loading on a dc-cpu node (the default for ImageNet; `LOADER_NODES=0`: local) |
 
 ## Model
 
@@ -103,12 +104,14 @@ when the node is less busy.
 # the recipe, global batch 1024 (128 per chip and micro-batch):
 RECIPE="--dataset imagenet --model vit-s/16 --epochs 90 --lr 1e-3 --warmup-steps 10000 --min-lr-factor 0 \
   --weight-decay 0.1 --mixup 0.2 --loader-workers 7 --log-every 50"
-ARGS="$RECIPE --max-steps 20 --eval-batches 2" sbatch -c 8 -t 00:30:00 -o $TT_BASE/logs/%x-%j.log \
-    tt-train/sources/examples/vit/train_vit.sbatch                        # smoke run
-NDEV=8 RUN_NAME=vits16-8dev ARGS="$RECIPE" sbatch --gres=gpu:8 -c 8 -t 24:00:00 -o $TT_BASE/logs/%x-%j.log \
-    tt-train/sources/examples/vit/train_vit.sbatch                        # 8 chips, 1 x 8 x 128
-RUN_NAME=vits16-1dev ARGS="$RECIPE --accum-steps 8" sbatch -c 8 -t 24:00:00 -o $TT_BASE/logs/%x-%j.log \
-    tt-train/sources/examples/vit/train_vit.sbatch                        # 1 chip, 8 x 128
+# submit_vit.sh: train_vit.sbatch with the data loading on a dc-cpu node (Remote data loading below); its options
+# go to the Galaxy part. LOADER_NODES=0 tt-train/sources/examples/vit/submit_vit.sh ... loads on the Galaxy instead.
+ARGS="$RECIPE --max-steps 20 --eval-batches 2" tt-train/sources/examples/vit/submit_vit.sh -t 00:30:00 \
+    -o $TT_BASE/logs/%x-%j.log                                            # smoke run
+NDEV=8 RUN_NAME=vits16-8dev ARGS="$RECIPE" tt-train/sources/examples/vit/submit_vit.sh --gres=gpu:8 -c 4 \
+    -t 24:00:00 -o $TT_BASE/logs/%x-%j.log                                # 8 chips, 1 x 8 x 128
+RUN_NAME=vits16-1dev ARGS="$RECIPE --accum-steps 8" tt-train/sources/examples/vit/submit_vit.sh -c 4 -t 24:00:00 \
+    -o $TT_BASE/logs/%x-%j.log                                            # 1 chip, 8 x 128
 # continue a run after the time limit (resumes from $TT_BASE/runs/<RUN_NAME>/ckpt.bin):
 #   the same command with RUN_NAME of that run and --dependency=afterany:<job id>
 ```
@@ -142,12 +145,20 @@ from GPFS scratch take ~8 ms each, so each worker reads its batch with `READ_THR
 ### Remote data loading (JURECA CPU nodes)
 
 The Galaxy node's 64 hardware threads (shared by up to 32 chips) cannot decode and augment ImageNet as fast as 8 chips
-train. Submitted as a heterogeneous job, `train_vit.sbatch` runs the loading on dc-cpu nodes instead (file name last):
+train. Submitted as a heterogeneous job, `train_vit.sbatch` runs the loading on dc-cpu nodes instead. `submit_vit.sh`
+does that by default: its options go to the Galaxy part, and it appends the CPU part (`LOADER_NODES` nodes, default 1;
+0 = local loading) with the same time limit. Written out:
 
 ```bash
-NDEV=8 RUN_NAME=vits16-8dev ARGS="$RECIPE" sbatch --gres=gpu:8 -c 8 -t 24:00:00 -o $TT_BASE/logs/%x-%j.log \
-    : -p dc-cpu -N 1 --ntasks-per-node=8 -c 16 tt-train/sources/examples/vit/train_vit.sbatch
+NDEV=8 RUN_NAME=vits16-8dev ARGS="$RECIPE" sbatch --gres=gpu:8 -c 4 -t 24:00:00 -o $TT_BASE/logs/%x-%j.log \
+    : -A training2661 -p dc-cpu -N 1 --ntasks-per-node=8 -c 16 -t 24:00:00 tt-train/sources/examples/vit/train_vit.sbatch
 ```
+
+- Options before `:` apply to the Galaxy part only, so the CPU part needs its own `-t`: without it, it gets dc-cpu's
+  default of 1 h and the loaders stop mid-run. The file name goes last (before the `:`, the job is not heterogeneous).
+  A heterogeneous job declared in the script (`#SBATCH hetjob`) would not work: command-line options such as
+  `--gres=gpu:8` then apply to every component, and the CPU nodes have no chips.
+- The training process needs ~2 CPUs with remote loading (`-c 4` is plenty; Slurm rounds up to whole cores).
 
 - Every task of the CPU component runs one loader server (`remote_loader.py`) with the data.Loader-s of the run. With S
   servers, server k makes batches k, k + S, ... of each pass; the trainer (`--loader-servers S`) receives them over
