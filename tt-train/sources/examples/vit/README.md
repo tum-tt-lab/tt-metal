@@ -162,13 +162,18 @@ NDEV=8 RUN_NAME=vits16-8dev ARGS="$RECIPE" sbatch --gres=gpu:8 -c 8 -t 24:00:00 
   1024 images). Workers per server default to the node's hardware threads / servers per node (`LOADER_ARGS="--workers
   N"` to change). A dc-cpu node is allocated (and billed) whole.
 
-Loader-only throughput into jrc0950 (ViT-S/16 training batches of 1024, fp32, 2026-12-07): 1 node x 1 server ~2200
-img/s, 1 x 4 ~5800, 1 x 8 ~11000, 2 x 4 ~11700. Training on 8 chips (300 steps of the recipe):
+Loader-only throughput into jrc0950 (ViT-S/16 training batches of 1024 in fp32, i.e. before the uint8 input change,
+2026-12-07): 1 node x 1 server ~2200 img/s, 1 x 4 ~5800, 1 x 8 ~11000, 2 x 4 ~11700. uint8 batches are 4x smaller.
 
-| input pipeline | img/s | `train/data_wait` |
+Training on 8 chips (2026-12-07, 400 steps of the recipe, `-c 8`, one seed per run so no run reads cached images; mean
+img/s over steps 50-400). Each row adds one commit; the remote column isolates the input format, since there the
+loader is not the bottleneck:
+
+| input pipeline | local, `--loader-workers 14` | remote, 1 dc-cpu node x 8 servers |
 |---|---|---|
-| local, `-c 8`, `--loader-workers 14` | 1060-1580 | 19-34% |
-| 1 dc-cpu node, 8 servers | ~2140 | ~12% |
+| fp32 batches, host normalize/mixup | 712 img/s (data wait 66%) | 2107 img/s (12%) |
+| + uint8 batches, device normalize/mixup | 1959 (66%) | **4105 (0%)** |
+| + concurrent reads | 3328 (32%) | 4104 (0%) |
 
-One node's servers could deliver ~5x more than the run consumed: the remaining limit is in the training process (on this
-branch it also converts every fp32 batch to bf16 for the upload).
+With remote loading the run is device-bound (no data wait, 4105 img/s in every interval): 90 epochs in ~7.7 h. The
+concurrent reads only matter for local loading; the CPU nodes' many workers already overlap their reads.
