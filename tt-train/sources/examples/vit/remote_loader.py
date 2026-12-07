@@ -246,6 +246,8 @@ def build_loaders(spec: dict, rank: int, world: int, workers: int, eval_workers:
     dataset_cls = {"cifar10": cifar10.CIFAR10, "imagenet": imagenet.ImageNet}[spec["dataset"]]
     data_dir = Path(spec["data_dir"]) if spec["data_dir"] else None
     prepare = functools.partial(_load_inputs_module().patchify, config=SimpleNamespace(**spec["layout"]))
+    if spec.get("bf16"):  # train_vit --host-bf16 loader
+        prepare = functools.partial(data.then_bf16, prepare)
     loaders = {}
     for i, (name, ls) in enumerate(spec["loaders"].items()):
         loaders[name] = data.Loader(
@@ -258,6 +260,7 @@ def build_loaders(spec: dict, rank: int, world: int, workers: int, eval_workers:
             mixup=ls["mixup"],
             shard=(rank, world),
             prefetch=prefetch,
+            host_float=spec.get("host_float", False),  # train_vit --input fp32
         )
     return loaders
 

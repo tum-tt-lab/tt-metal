@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import Callable, Iterator, NamedTuple, Protocol
 
+import ml_dtypes
 import numpy as np
 import torch
 
@@ -38,7 +39,7 @@ class ImageDataset(Protocol):
 
 
 class Batch(NamedTuple):
-    inputs: np.ndarray  # prepare(uint8 images), e.g. uint8 pixel patches
+    inputs: np.ndarray  # prepare(images): uint8 pixel patches, or with host_float normalized (and mixed) float32 ones
     labels: np.ndarray  # (B,) int
     lam: float  # mixup weight: the device mixes lam * image + (1 - lam) * a partner image; 1.0 without mixup
 
@@ -49,19 +50,46 @@ def mixup_lam(alpha: float, rng: np.random.Generator) -> float:
     return max(lam, 1.0 - lam)
 
 
+def normalize(images: np.ndarray, mean, std) -> np.ndarray:
+    """uint8 (B, 3, H, W) -> float32, per-channel standardized."""
+    mean = np.asarray(mean, dtype=np.float32).reshape(1, 3, 1, 1)
+    std = np.asarray(std, dtype=np.float32).reshape(1, 3, 1, 1)
+    return (images.astype(np.float32) / 255.0 - mean) / std
+
+
+def to_bf16_bits(x: np.ndarray) -> np.ndarray:
+    """float32 -> bfloat16 as its uint16 bit patterns, rounded to nearest even like ttnn's own float32 -> bfloat16
+    conversion (so the device gets the same values). uint16, because torch and the remote loader's frames carry it;
+    train_vit's Devices.to_device views it as ml_dtypes.bfloat16 again."""
+    return x.astype(ml_dtypes.bfloat16).view(np.uint16)
+
+
+def then_bf16(prepare: Callable[[np.ndarray], np.ndarray], images: np.ndarray) -> np.ndarray:
+    """prepare(images) as bfloat16 bits (to_bf16_bits): batch preparation that also does the host's float32 -> bfloat16
+    conversion in the loader workers. Use as functools.partial(then_bf16, prepare)."""
+    return to_bf16_bits(prepare(images))
+
+
 class _Batches(torch.utils.data.Dataset):
     """An (indices, seed or None) item -> one prepared batch; runs in the workers.
 
-    With a seed, the batch is augmented (if augment) and gets a mixup weight (if mixup > 0) drawn from that seed."""
+    With a seed, the batch is augmented (if augment) and gets a mixup weight (if mixup > 0) drawn from that seed.
+    host_float (train_vit --input fp32): the workers also normalize the batch in float32 and mix each image with its
+    predecessor in the whole batch (the first with the last), as before the uint8 input; otherwise the device does."""
 
-    def __init__(self, dataset: ImageDataset, prepare: Callable, augment: bool, mixup: float) -> None:
+    def __init__(self, dataset: ImageDataset, prepare: Callable, augment: bool, mixup: float, host_float: bool) -> None:
         self.dataset, self.prepare, self.augment, self.mixup = dataset, prepare, augment, mixup
+        self.host_float = host_float
 
     def __getitem__(self, item):
         indices, seed = item
         rng = None if seed is None else np.random.default_rng(seed)
         images, labels = self.dataset.load(indices, rng if self.augment else None)
         lam = mixup_lam(self.mixup, rng) if rng is not None and self.mixup > 0 else 1.0
+        if self.host_float:
+            images = normalize(images, self.dataset.MEAN, self.dataset.STD)
+            if lam < 1.0:
+                images = lam * images + (1.0 - lam) * np.roll(images, 1, axis=0)
         # torch tensors travel through shared memory
         return torch.from_numpy(self.prepare(images)), torch.from_numpy(labels.astype(np.int64)), lam
 
@@ -99,14 +127,16 @@ class Loader:
         mixup: float = 0.0,
         shard: tuple[int, int] = (0, 1),
         prefetch: int = 2,
+        host_float: bool = False,
     ) -> None:
         """shard (k, n): make only batches k, k + n, k + 2n, ... of each pass (with the same indices and random draws
         as unsharded); n loaders with shards (0, n) ... (n - 1, n) together make every batch (remote_loader.py).
-        prefetch: batches in flight per worker (DataLoader prefetch_factor)."""
+        prefetch: batches in flight per worker (DataLoader prefetch_factor).
+        host_float: normalize and mix in the workers (float32 batches; see _Batches)."""
         self.dataset, self.batch_size, self.seed, self.shard = dataset, batch_size, seed, shard
         self._items = _Items()
         self._loader = torch.utils.data.DataLoader(
-            _Batches(dataset, prepare, augment, mixup),
+            _Batches(dataset, prepare, augment, mixup, host_float),
             sampler=self._items,
             batch_size=None,
             num_workers=workers,
