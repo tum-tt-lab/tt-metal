@@ -40,6 +40,7 @@ class ImageDataset(Protocol):
 
 class Batch(NamedTuple):
     inputs: np.ndarray  # prepare(images): uint8 pixel patches, or with host_float normalized (and mixed) float32 ones
+    # (or their bfloat16 bits as uint16, data.then_bf16)
     labels: np.ndarray  # (B,) int
     lam: float  # mixup weight: the device mixes lam * image + (1 - lam) * a partner image; 1.0 without mixup
 
@@ -74,12 +75,15 @@ class _Batches(torch.utils.data.Dataset):
     """An (indices, seed or None) item -> one prepared batch; runs in the workers.
 
     With a seed, the batch is augmented (if augment) and gets a mixup weight (if mixup > 0) drawn from that seed.
-    host_float (train_vit --input fp32): the workers also normalize the batch in float32 and mix each image with its
-    predecessor in the whole batch (the first with the last), as before the uint8 input; otherwise the device does."""
+    host_float (train_vit --input fp32): the workers also normalize the batch in float32 and mix it; otherwise the
+    device does. The batch is split into mix_groups equal parts (one per device, or 1: the whole batch, as before the
+    uint8 input), and each image is mixed with its predecessor in its part (the first with the last)."""
 
-    def __init__(self, dataset: ImageDataset, prepare: Callable, augment: bool, mixup: float, host_float: bool) -> None:
+    def __init__(
+        self, dataset: ImageDataset, prepare: Callable, augment: bool, mixup: float, host_float: bool, mix_groups: int
+    ) -> None:
         self.dataset, self.prepare, self.augment, self.mixup = dataset, prepare, augment, mixup
-        self.host_float = host_float
+        self.host_float, self.mix_groups = host_float, mix_groups
 
     def __getitem__(self, item):
         indices, seed = item
@@ -89,7 +93,8 @@ class _Batches(torch.utils.data.Dataset):
         if self.host_float:
             images = normalize(images, self.dataset.MEAN, self.dataset.STD)
             if lam < 1.0:
-                images = lam * images + (1.0 - lam) * np.roll(images, 1, axis=0)
+                parts = images.reshape(self.mix_groups, -1, *images.shape[1:])  # a full batch: divisible
+                images = lam * images + (1.0 - lam) * np.roll(parts, 1, axis=1).reshape(images.shape)
         # torch tensors travel through shared memory
         return torch.from_numpy(self.prepare(images)), torch.from_numpy(labels.astype(np.int64)), lam
 
@@ -128,15 +133,16 @@ class Loader:
         shard: tuple[int, int] = (0, 1),
         prefetch: int = 2,
         host_float: bool = False,
+        mix_groups: int = 1,
     ) -> None:
         """shard (k, n): make only batches k, k + n, k + 2n, ... of each pass (with the same indices and random draws
         as unsharded); n loaders with shards (0, n) ... (n - 1, n) together make every batch (remote_loader.py).
         prefetch: batches in flight per worker (DataLoader prefetch_factor).
-        host_float: normalize and mix in the workers (float32 batches; see _Batches)."""
+        host_float: normalize and mix in the workers (float32 batches), within mix_groups parts (see _Batches)."""
         self.dataset, self.batch_size, self.seed, self.shard = dataset, batch_size, seed, shard
         self._items = _Items()
         self._loader = torch.utils.data.DataLoader(
-            _Batches(dataset, prepare, augment, mixup, host_float),
+            _Batches(dataset, prepare, augment, mixup, host_float, mix_groups),
             sampler=self._items,
             batch_size=None,
             num_workers=workers,

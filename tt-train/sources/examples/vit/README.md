@@ -178,27 +178,35 @@ loader is not the bottleneck:
 With remote loading the run is device-bound (no data wait, 4105 img/s in every interval): 90 epochs in ~7.7 h. The
 concurrent reads only matter for local loading; the CPU nodes' many workers already overlap their reads.
 
-### Both input pipelines: `--input`, `--host-bf16`
+### Both input pipelines: `--input`, `--host-bf16`, `--mixup-partner`, `--read-threads`
 
-The fp32 pipeline (before the uint8 input) is still available, so a change can be measured against either:
+The fp32 pipeline (before the uint8 input) is still available, and each difference between the two can be switched
+on its own, so a change can be measured in isolation:
 
 - `--input uint8` (default): uint8 batches; the device normalizes, mixes and pads them.
-- `--input fp32`: the loader workers normalize and mix in float32 (mixup partner = predecessor in the whole
-  micro-batch, not on the same device); the batch is uploaded as bf16 and the model only pads it
-  (`ViTConfig.host_normalized`). Same losses as the fp32 pipeline had, step for step.
-- `--host-bf16` (with `--input fp32`) picks where the float32 -> bf16 conversion runs, with identical results: `ttnn`
-  (default) inside `Tensor.from_numpy`, whose element-by-element conversion takes ~310 ms per 1024-image batch on one
-  thread; `numpy` with ml_dtypes before the upload (~100 ms); `loader` in the loader workers, which then ship bf16
-  (half the bytes, no conversion in the training process).
+- `--input fp32`: the loader workers normalize and mix in float32; the batch is uploaded as bf16 and the model only
+  pads it (`ViTConfig.host_normalized`).
+- `--host-bf16 {loader,ttnn}` (`--input fp32`): where the float32 -> bf16 conversion runs, with identical results.
+  `loader` (default): in the loader workers, which then ship bf16 (half the bytes). `ttnn`: in the training process,
+  inside `Tensor.from_numpy`, whose element-by-element conversion takes ~310 ms per 1024-image batch on one thread
+  and holds the GIL (as before; ml_dtypes does the same conversion in ~100 ms).
+- `--mixup-partner {device,batch}`: the image mixed into each image is its predecessor on the same device (default,
+  and the only choice with uint8, which mixes on the device) or in the whole micro-batch (`--input fp32` only, as
+  before). With `device`, fp32 and uint8 do the same math and differ only in rounding.
+- `--read-threads N` (default 16): ImageNet JPEG reads in flight per loader worker; 1 reads one at a time.
 
-8 chips, remote loading, 400 steps, seed 42 (2026-12-07; the first three ran at the same time on the node):
+`--input fp32 --host-bf16 ttnn --mixup-partner batch` is the fp32 pipeline as it was. 8 chips, remote loading (1
+CPU node x 8 servers), 400 steps, seed 42, one run at a time (2026-12-07); img/s over steps 100-400:
 
-| `--input` | `--host-bf16` | img/s |
-|---|---|---|
-| uint8 | - | 4105 |
-| fp32 | ttnn | 2257 |
-| fp32 | numpy | 3586 |
-| fp32 | loader | 3909 |
+| arguments | img/s | data wait | losses |
+|---|---|---|---|
+| `--input fp32 --host-bf16 ttnn --mixup-partner batch` | 2277 | 11% | identical to the fp32 pipeline before |
+| `--input fp32 --mixup-partner batch` | 3961 | 7% | identical to the row above |
+| `--input fp32` | 3973 | 3% | within rounding of uint8 |
+| `--input uint8` (default) | 4107 | 0% | identical to the uint8 pipeline before |
+| `--input uint8 --read-threads 1` | 4106 | 0% | identical to the row above |
 
-The fp32 pipeline is limited by the bf16 conversion and upload in the training process: with `numpy` or `loader` it
-gets within ~5-15% of uint8. uint8 also moves 2.3x fewer bytes than bf16, which matters more with more chips.
+The fp32 pipeline was limited by ttnn's bf16 conversion in the training process; converted in the loader it gets
+within ~3% of uint8, which also moves 2.3x fewer bytes (more important with more chips). Concurrent reads do not
+matter with remote loading (many workers already overlap their reads); with local loading they took uint8 from 1959
+to 3328 img/s (input pipeline benchmark above).

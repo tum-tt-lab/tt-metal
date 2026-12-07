@@ -53,12 +53,15 @@ DATASETS = {"cifar10": cifar10.CIFAR10, "imagenet": imagenet.ImageNet}
 # the params' bf16 view; in bf16, updates below half an ulp (weight decay, late small steps, beta2 decay) are lost.
 MASTER_DTYPES = {"float32": ttnn.DataType.FLOAT32, "bfloat16": ttnn.DataType.BFLOAT16}
 # --input: where normalization and mixup run. uint8 = on the device (uint8 batches); fp32 = in the loader workers, as
-# before the uint8 input (float32 batches, uploaded as bf16; mixup partners across the whole micro-batch).
+# before the uint8 input (float32 batches, uploaded as bf16).
 INPUTS = ("uint8", "fp32")
 # --host-bf16 (--input fp32): where a batch's float32 -> bfloat16 conversion runs. One ViT-S/16 batch of 1024 to 8 chips
-# (jrc0950, 2026-12-07): ttnn's conversion ~310 ms of a 376 ms Tensor.from_numpy, ml_dtypes ~100 ms, the upload of the
-# bfloat16 result ~67 ms.
-HOST_BF16 = ("ttnn", "numpy", "loader")
+# (jrc0950, 2026-12-07): ttnn's own conversion is ~310 ms of a 376 ms Tensor.from_numpy (one thread, element by
+# element; ml_dtypes does it in ~100 ms), the upload of a bfloat16 array ~67 ms.
+HOST_BF16 = ("loader", "ttnn")
+# --mixup-partner: the image mixed into each image is its predecessor on the same device (the only choice with
+# --input uint8, mixed on the device) or in the whole micro-batch (--input fp32 before --mixup-partner existed).
+MIXUP_PARTNERS = ("device", "batch")
 MODELS = {
     # ViT-Tiny with 4x4 patches for 32x32 CIFAR
     "vit-ti/4": dict(patch_size=4, embedding_dim=192, num_heads=3, num_blocks=12, dropout=0.1),
@@ -113,15 +116,28 @@ def parse_args() -> argparse.Namespace:
         choices=INPUTS,
         default="uint8",
         help="input pipeline: uint8 = the device normalizes and mixes uint8 batches; fp32 = the loader workers do, in "
-        "float32 (the pipeline before the uint8 input, same results)",
+        "float32 (the pipeline before the uint8 input; with --mixup-partner batch, same results)",
     )
     t.add_argument(
         "--host-bf16",
         choices=HOST_BF16,
-        default="ttnn",
-        help="--input fp32: where a batch's float32 -> bfloat16 conversion runs (same values in every mode): ttnn = in "
-        "the training process, inside the upload (Tensor.from_numpy); numpy = in the training process with ml_dtypes "
-        "before the upload; loader = in the loader workers (local or remote), which ship bfloat16 (half the bytes)",
+        default=None,
+        help="--input fp32: where a batch's float32 -> bfloat16 conversion runs (same values either way): loader "
+        "(default) = in the loader workers (local or remote), which ship bfloat16 (half the bytes); ttnn = in the "
+        "training process, inside the upload (Tensor.from_numpy: slow, as before)",
+    )
+    t.add_argument(
+        "--mixup-partner",
+        choices=MIXUP_PARTNERS,
+        default=None,
+        help="the image mixed into each image: its predecessor on the same device (default; the only choice with "
+        "--input uint8) or in the whole micro-batch (--input fp32: the pipeline before the uint8 input)",
+    )
+    t.add_argument(
+        "--read-threads",
+        type=int,
+        default=imagenet.READ_THREADS,
+        help="imagenet: JPEG reads in flight per loader worker (1: one at a time)",
     )
     t.add_argument("--seed", type=int, default=42)
     o = p.add_argument_group("eval / logging / checkpoints")
@@ -147,8 +163,15 @@ def parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if args.num_devices < 1 or args.accum_steps < 1:
         p.error("--num-devices and --accum-steps must be >= 1")
-    if args.input != "fp32" and args.host_bf16 != "ttnn":
-        p.error("--host-bf16 applies to --input fp32 only")
+    if args.read_threads < 1:
+        p.error("--read-threads must be >= 1")
+    if args.input == "fp32":
+        args.host_bf16 = args.host_bf16 or "loader"
+        args.mixup_partner = args.mixup_partner or "device"
+    elif args.host_bf16 is not None or args.mixup_partner == "batch":
+        p.error("--host-bf16 and --mixup-partner batch apply to --input fp32 only")
+    else:
+        args.mixup_partner = "device"
     if args.loader_servers > 0 and args.loader_dir is None:
         p.error("--loader-servers needs --loader-dir")
     return args
@@ -180,15 +203,15 @@ class Devices:
 
     --input uint8: mixup runs on the device(s), after the upload: each image is mixed with its predecessor on the same
     device (the first with the last), so it needs no data from other devices; mix_partners gives their labels.
-    --input fp32: the batch arrives normalized and mixed (each image with its predecessor in the whole micro-batch) and
-    is uploaded as bf16 (--host-bf16 says where it is converted).
+    --input fp32: the batch arrives normalized and mixed (each image with its predecessor on the same device, or in the
+    whole micro-batch: --mixup-partner) and is uploaded as bf16 (--host-bf16 says where it is converted).
     """
 
     DP_AXIS = 1  # mesh (1, N): the data-parallel axis
     REDUCE_DTYPE = ttnn.DataType.FLOAT32  # the cross-device gradient sum; the average is cast back to bf16
 
-    def __init__(self, num_devices: int, input: str = "uint8", host_bf16: str = "ttnn") -> None:
-        self.n, self.input, self.host_bf16 = num_devices, input, host_bf16
+    def __init__(self, num_devices: int, input: str = "uint8", mixup_partner: str = "device") -> None:
+        self.n, self.input, self.mixup_partner = num_devices, input, mixup_partner
         self.ctx = ttml.autograd.AutoContext.get_instance()
         if self.n > 1:
             ttml.open_device_mesh(ttml.Mesh((1, self.n), ("_", "dp")))
@@ -210,8 +233,6 @@ class Devices:
         if self.input == "fp32":  # normalized and mixed in the loader (lam is only for the loss)
             if pixels.dtype == np.uint16:  # bfloat16 bits from the loader workers (--host-bf16 loader)
                 pixels = pixels.view(ml_dtypes.bfloat16)
-            elif self.host_bf16 == "numpy":
-                pixels = pixels.astype(ml_dtypes.bfloat16)
             # A bfloat16 array is uploaded as is; a float32 one is converted by ttnn on the way (--host-bf16 ttnn).
             tt_x = ttml.autograd.Tensor.from_numpy(pixels, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, self.mapper)
             return tt_x, self.labels(y)
@@ -230,9 +251,9 @@ class Devices:
         return ttml.autograd.Tensor(x, False), self.labels(y)
 
     def mix_partners(self, y: np.ndarray) -> np.ndarray:
-        """The labels of the images mixed into each image of y: its predecessor on the same device (--input uint8) or in
-        the whole micro-batch (--input fp32, mixed in the loader)."""
-        if self.input == "fp32":
+        """The labels of the images mixed into each image of y: its predecessor on the same device, or in the whole
+        micro-batch (--mixup-partner batch)."""
+        if self.mixup_partner == "batch":
             return np.roll(y, 1)
         return np.roll(y.reshape(self.n, -1), 1, axis=1).reshape(-1)
 
@@ -418,8 +439,9 @@ def main() -> None:
 
     dataset_cls = DATASETS[args.dataset]
     train_split, *eval_splits = dataset_cls.SPLITS
-    train_set = dataset_cls(train_split, args.data_dir)
-    eval_sets = {split: dataset_cls(split, args.data_dir) for split in eval_splits}
+    reads = {"read_threads": args.read_threads} if dataset_cls is imagenet.ImageNet else {}
+    train_set = dataset_cls(train_split, args.data_dir, **reads)
+    eval_sets = {split: dataset_cls(split, args.data_dir, **reads) for split in eval_splits}
     print(f"{args.dataset}: " + ", ".join(f"{s} {len(d)}" for s, d in {train_split: train_set, **eval_sets}.items()))
     model_args = MODELS[args.model] | ({} if args.dropout is None else {"dropout": args.dropout})
     config = ViTConfig(image_size=dataset_cls.IMAGE_SIZE, num_classes=dataset_cls.NUM_CLASSES,
@@ -431,6 +453,7 @@ def main() -> None:
         train_split: (train_set, not args.no_augment, args.mixup),
         **{s: (d, False, 0.0) for s, d in eval_sets.items()},
     }
+    mix_groups = 1 if args.mixup_partner == "batch" else args.num_devices  # --input fp32: mixup in the loader workers
     if args.loader_servers > 0:
         spec = {
             "dataset": args.dataset,
@@ -439,7 +462,9 @@ def main() -> None:
             "seed": args.seed,
             "layout": {f: getattr(config, f) for f in LAYOUT_FIELDS},  # patchify's config on the servers
             "host_float": args.input == "fp32",
+            "mix_groups": mix_groups,
             "bf16": args.host_bf16 == "loader",
+            "read_threads": args.read_threads,
             "loaders": {s: {"split": s, "augment": aug, "mixup": mix} for s, (_, aug, mix) in splits.items()},
         }
         loaders = remote_loader.connect(args.loader_dir, args.loader_servers, spec)
@@ -448,12 +473,12 @@ def main() -> None:
         if args.host_bf16 == "loader":
             prepare = functools.partial(data.then_bf16, prepare)
         loaders = {s: data.Loader(d, micro_batch, prepare, workers=args.loader_workers, seed=args.seed, augment=aug,
-                                  mixup=mix, host_float=args.input == "fp32")
+                                  mixup=mix, host_float=args.input == "fp32", mix_groups=mix_groups)
                    for s, (d, aug, mix) in splits.items()}  # fmt: skip
     train_loader = loaders[train_split]
     eval_loaders = {split: loaders[split] for split in eval_splits}
 
-    devices = Devices(args.num_devices, args.input, args.host_bf16)
+    devices = Devices(args.num_devices, args.input, args.mixup_partner)
     ctx = devices.ctx
     try:
         model = ViT(config)

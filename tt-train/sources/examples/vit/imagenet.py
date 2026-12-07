@@ -46,8 +46,9 @@ REPO = "ILSVRC/imagenet-1k"
 PACKED = {"train": 1_281_167, "validation": 50_000}  # packed split -> images
 MINIVAL_FRACTION = 0.01
 SPLIT_SEED = 0
-# Concurrent reads per (worker) process. A random read on JURECA's GPFS scratch takes ~8 ms (p99 ~35 ms), 4x a
-# decode: read one at a time, a worker would wait on I/O most of the time.
+# Default concurrent reads per (worker) process (ImageNet read_threads, train_vit --read-threads). A random read on
+# JURECA's GPFS scratch takes ~8 ms (p99 ~35 ms), 4x a decode: read one at a time, a worker would wait on I/O most of
+# the time.
 READ_THREADS = 16
 
 
@@ -66,7 +67,9 @@ class ImageNet:
     NUM_CLASSES = 1000
     SPLITS = ("train", "minival", "val")
 
-    def __init__(self, split: str, data_dir: Path | None = None) -> None:
+    def __init__(self, split: str, data_dir: Path | None = None, read_threads: int = READ_THREADS) -> None:
+        """read_threads: JPEG reads in flight per (worker) process; 1 reads one at a time."""
+        self.read_threads = read_threads
         if split not in self.SPLITS:
             raise ValueError(f"split {split!r}, expected one of {self.SPLITS}")
         data_dir = data_dir or default_data_dir()
@@ -104,11 +107,11 @@ class ImageNet:
         return len(self.rows)
 
     def _read(self, rows: np.ndarray) -> list[bytes]:
-        """The JPEG bytes of rows, READ_THREADS preads at a time; file and threads are opened once per (worker)
+        """The JPEG bytes of rows, read_threads preads at a time; file and threads are opened once per (worker)
         process."""
         if self._pid != os.getpid():
             self._fd, self._pid = os.open(self.path, os.O_RDONLY), os.getpid()
-            self._pool = ThreadPoolExecutor(READ_THREADS)
+            self._pool = ThreadPoolExecutor(self.read_threads)
         spans = [(int(self.offsets[r]), int(self.offsets[r + 1])) for r in rows]
         return list(self._pool.map(lambda span: os.pread(self._fd, span[1] - span[0], span[0]), spans))
 
