@@ -97,8 +97,13 @@ class Loader:
         seed: int = 0,
         augment: bool = False,
         mixup: float = 0.0,
+        shard: tuple[int, int] = (0, 1),
+        prefetch: int = 2,
     ) -> None:
-        self.dataset, self.batch_size, self.seed = dataset, batch_size, seed
+        """shard (k, n): make only batches k, k + n, k + 2n, ... of each pass (with the same indices and random draws
+        as unsharded); n loaders with shards (0, n) ... (n - 1, n) together make every batch (remote_loader.py).
+        prefetch: batches in flight per worker (DataLoader prefetch_factor)."""
+        self.dataset, self.batch_size, self.seed, self.shard = dataset, batch_size, seed, shard
         self._items = _Items()
         self._loader = torch.utils.data.DataLoader(
             _Batches(dataset, prepare, augment, mixup),
@@ -107,6 +112,7 @@ class Loader:
             num_workers=workers,
             persistent_workers=workers > 0,
             multiprocessing_context="fork" if workers > 0 else None,  # workers share the dataset copy-on-write
+            prefetch_factor=prefetch if workers > 0 else None,
         )
         if workers > 0:
             iter(self._loader)  # starts the workers; there are no items yet, so they do no work
@@ -131,6 +137,7 @@ class Loader:
         return self._run([(np.arange(s, min(s + self.batch_size, n)), None) for s in starts])
 
     def _run(self, items: list) -> Iterator[Batch]:
-        self._items.items = items
+        k, n = self.shard
+        self._items.items = items[k::n]
         for inputs, labels, lam in self._loader:
             yield Batch(inputs.numpy(), labels.numpy(), float(lam))

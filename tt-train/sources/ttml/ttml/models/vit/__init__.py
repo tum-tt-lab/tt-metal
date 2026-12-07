@@ -54,6 +54,7 @@ from ..nanogpt.gpt_mlp import GPTMLP
 from ..nanogpt.multi_head_attention import MultiHeadAttention
 from ..nanogpt.pos_embedding import TrainablePositionalEmbedding
 from .autograd_ops import mean_tokens, select_first_token, tanh
+from .inputs import patchify  # noqa: F401 (re-export)
 
 TILE = 32
 
@@ -134,20 +135,6 @@ class ViTConfig:
     @property
     def padded_seq_len(self) -> int:
         return (self.seq_len + TILE - 1) // TILE * TILE
-
-
-def patchify(images: np.ndarray, config: ViTConfig) -> np.ndarray:
-    """(B, C, H, W) images -> (B, 1, seq_len, patch_dim) pixel patches of the same dtype (e.g. uint8).
-
-    With pool='cls', row 0 is the zero [CLS] slot. The other rows hold the flattened patches (C, P, P
-    order, like a conv weight) in row-major grid order. The model pads the rows to padded_seq_len.
-    """
-    B, C, H, W = images.shape
-    P = config.patch_size
-    g = H // P
-    patches = images.reshape(B, C, g, P, g, P).transpose(0, 2, 4, 1, 3, 5).reshape(B, 1, g * g, C * P * P)
-    r0 = config.first_patch_row
-    return np.concatenate([np.zeros((B, 1, r0, C * P * P), images.dtype), patches], axis=2) if r0 else patches
 
 
 def posemb_sincos_2d(grid: int, dim: int, temperature: float = 10_000.0) -> np.ndarray:

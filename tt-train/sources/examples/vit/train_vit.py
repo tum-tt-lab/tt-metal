@@ -39,11 +39,13 @@ from ttml.checkpointing import load_checkpoint, save_checkpoint
 from ttml.common.run_logger import RunLogger
 from ttml.common.utils import no_grad, set_seed
 from ttml.models.vit import ViT, ViTConfig, patchify, set_recording
+from ttml.models.vit.inputs import LAYOUT_FIELDS
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cifar10  # noqa: E402
 import data  # noqa: E402
 import imagenet  # noqa: E402
+import remote_loader  # noqa: E402
 
 DATASETS = {"cifar10": cifar10.CIFAR10, "imagenet": imagenet.ImageNet}
 # Parameter storage (master weights). With float32, AdamW keeps fp32 params and moments and forward/backward run on
@@ -90,6 +92,14 @@ def parse_args() -> argparse.Namespace:
         help="host processes that load, augment and patchify (uint8) upcoming batches while the device trains "
         "(0: inline)",
     )
+    t.add_argument(
+        "--loader-servers",
+        type=int,
+        default=0,
+        help="> 0: batches come from this many remote loader servers instead of --loader-workers (remote_loader.py; "
+        "train_vit.sbatch starts them on CPU nodes)",
+    )
+    t.add_argument("--loader-dir", type=Path, default=None, help="rendezvous directory shared with the loader servers")
     t.add_argument("--seed", type=int, default=42)
     o = p.add_argument_group("eval / logging / checkpoints")
     o.add_argument("--eval-every", type=int, default=1, help="evaluate every N epochs")
@@ -114,6 +124,8 @@ def parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if args.num_devices < 1 or args.accum_steps < 1:
         p.error("--num-devices and --accum-steps must be >= 1")
+    if args.loader_servers > 0 and args.loader_dir is None:
+        p.error("--loader-servers needs --loader-dir")
     return args
 
 
@@ -375,11 +387,27 @@ def main() -> None:
     config = ViTConfig(image_size=dataset_cls.IMAGE_SIZE, num_classes=dataset_cls.NUM_CLASSES,
                        pixel_mean=dataset_cls.MEAN, pixel_std=dataset_cls.STD, **model_args)  # fmt: skip
 
-    # Before the devices open (see data.Loader).
-    loader = functools.partial(data.Loader, batch_size=micro_batch, prepare=functools.partial(patchify, config=config),
-                               workers=args.loader_workers, seed=args.seed)  # fmt: skip
-    train_loader = loader(train_set, augment=not args.no_augment, mixup=args.mixup)
-    eval_loaders = {split: loader(d) for split, d in eval_sets.items()}
+    # Before the devices open (see data.Loader). split -> (dataset, augment, mixup)
+    splits = {
+        train_split: (train_set, not args.no_augment, args.mixup),
+        **{s: (d, False, 0.0) for s, d in eval_sets.items()},
+    }
+    if args.loader_servers > 0:
+        spec = {
+            "dataset": args.dataset,
+            "data_dir": str(args.data_dir.resolve()) if args.data_dir else None,
+            "batch_size": micro_batch,
+            "seed": args.seed,
+            "layout": {f: getattr(config, f) for f in LAYOUT_FIELDS},  # patchify's config on the servers
+            "loaders": {s: {"split": s, "augment": aug, "mixup": mix} for s, (_, aug, mix) in splits.items()},
+        }
+        loaders = remote_loader.connect(args.loader_dir, args.loader_servers, spec)
+    else:
+        prepare = functools.partial(patchify, config=config)
+        loaders = {s: data.Loader(d, micro_batch, prepare, workers=args.loader_workers, seed=args.seed, augment=aug,
+                                  mixup=mix) for s, (d, aug, mix) in splits.items()}  # fmt: skip
+    train_loader = loaders[train_split]
+    eval_loaders = {split: loaders[split] for split in eval_splits}
 
     devices = Devices(args.num_devices)
     ctx = devices.ctx

@@ -9,9 +9,10 @@ several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 Im
 | `ttml/models/vit/` (in `sources/ttml/`) | `ViT`, `ViTConfig`, `patchify`, autograd ops |
 | `train_vit.py` | training loop: AdamW, warmup + cosine LR, grad clipping, gradient accumulation, mixup, eval each epoch, checkpoints, DDP |
 | `data.py` | batch loading shared by the datasets: worker processes load, augment and patchify (uint8) |
+| `remote_loader.py` | the same batches made on other machines (JURECA CPU nodes) and sent over TCP |
 | `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
 | `imagenet.py` | ImageNet-1k (packed), minival split, the paper's augmentation; run it directly to download and pack |
-| `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips); logs to CSV and offline wandb |
+| `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips, optionally with CPU nodes for loading); logs to CSV and offline wandb |
 
 ## Model
 
@@ -137,3 +138,37 @@ Speed (jrc0950, one epoch = 1238 steps, 8 chips, `-c 8`, `--loader-workers 14`):
 The loader still sets the pace (`train/data_wait` ~35%; steps without waiting run at ~3900 img/s). Random reads
 from GPFS scratch take ~8 ms each, so each worker reads its batch with `READ_THREADS` concurrent preads
 (`imagenet.py`). 1 chip (earlier pipeline, device-bound): 39 min per epoch, 544 img/s.
+
+### Remote data loading (JURECA CPU nodes)
+
+The Galaxy node's 64 hardware threads (shared by up to 32 chips) cannot decode and augment ImageNet as fast as 8 chips
+train. Submitted as a heterogeneous job, `train_vit.sbatch` runs the loading on dc-cpu nodes instead (file name last):
+
+```bash
+NDEV=8 RUN_NAME=vits16-8dev ARGS="$RECIPE" sbatch --gres=gpu:8 -c 8 -t 24:00:00 -o $TT_BASE/logs/%x-%j.log \
+    : -p dc-cpu -N 1 --ntasks-per-node=8 -c 16 tt-train/sources/examples/vit/train_vit.sbatch
+```
+
+- Every task of the CPU component runs one loader server (`remote_loader.py`) with the data.Loader-s of the run. With S
+  servers, server k makes batches k, k + S, ... of each pass; the trainer (`--loader-servers S`) receives them over
+  InfiniBand and yields them in order. A batch is a pure function of (seed, epoch, index), so a run gets exactly the
+  batches of local loading (checked: same losses and eval results, step for step) and resumes the same way.
+- Rendezvous through `<run dir>/loaders-<job id>`: the trainer writes `spec.json`, the servers build their loaders and
+  write their addresses. Requests carry a per-job token (`LOADER_TOKEN`); frames are JSON headers + raw arrays, no
+  pickle.
+- The servers cannot import ttnn (dc-cpu runs Rocky 9, ttnn needs a newer glibc), so `patchify` lives in the
+  numpy-only `ttml/models/vit/inputs.py`, which they load by path.
+- Use several servers per node: one server process forwards only ~2000 img/s of fp32 ViT-S/16 batches (700 MB per
+  1024 images). Workers per server default to the node's hardware threads / servers per node (`LOADER_ARGS="--workers
+  N"` to change). A dc-cpu node is allocated (and billed) whole.
+
+Loader-only throughput into jrc0950 (ViT-S/16 training batches of 1024, fp32, 2026-12-07): 1 node x 1 server ~2200
+img/s, 1 x 4 ~5800, 1 x 8 ~11000, 2 x 4 ~11700. Training on 8 chips (300 steps of the recipe):
+
+| input pipeline | img/s | `train/data_wait` |
+|---|---|---|
+| local, `-c 8`, `--loader-workers 14` | 1060-1580 | 19-34% |
+| 1 dc-cpu node, 8 servers | ~2140 | ~12% |
+
+One node's servers could deliver ~5x more than the run consumed: the remaining limit is in the training process (on this
+branch it also converts every fp32 batch to bf16 for the upload).
