@@ -177,3 +177,28 @@ loader is not the bottleneck:
 
 With remote loading the run is device-bound (no data wait, 4105 img/s in every interval): 90 epochs in ~7.7 h. The
 concurrent reads only matter for local loading; the CPU nodes' many workers already overlap their reads.
+
+### Both input pipelines: `--input`, `--host-bf16`
+
+The fp32 pipeline (before the uint8 input) is still available, so a change can be measured against either:
+
+- `--input uint8` (default): uint8 batches; the device normalizes, mixes and pads them.
+- `--input fp32`: the loader workers normalize and mix in float32 (mixup partner = predecessor in the whole
+  micro-batch, not on the same device); the batch is uploaded as bf16 and the model only pads it
+  (`ViTConfig.host_normalized`). Same losses as the fp32 pipeline had, step for step.
+- `--host-bf16` (with `--input fp32`) picks where the float32 -> bf16 conversion runs, with identical results: `ttnn`
+  (default) inside `Tensor.from_numpy`, whose element-by-element conversion takes ~310 ms per 1024-image batch on one
+  thread; `numpy` with ml_dtypes before the upload (~100 ms); `loader` in the loader workers, which then ship bf16
+  (half the bytes, no conversion in the training process).
+
+8 chips, remote loading, 400 steps, seed 42 (2026-12-07; the first three ran at the same time on the node):
+
+| `--input` | `--host-bf16` | img/s |
+|---|---|---|
+| uint8 | - | 4105 |
+| fp32 | ttnn | 2257 |
+| fp32 | numpy | 3586 |
+| fp32 | loader | 3909 |
+
+The fp32 pipeline is limited by the bf16 conversion and upload in the training process: with `numpy` or `loader` it
+gets within ~5-15% of uint8. uint8 also moves 2.3x fewer bytes than bf16, which matters more with more chips.
