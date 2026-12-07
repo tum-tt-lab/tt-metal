@@ -24,7 +24,6 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
-import functools
 import math
 import os
 import sys
@@ -39,16 +38,14 @@ import ttml
 from ttml.checkpointing import load_checkpoint, save_checkpoint
 from ttml.common.run_logger import RunLogger
 from ttml.common.utils import no_grad, set_seed
-from ttml.models.vit import ViT, ViTConfig, patchify, set_recording
+from ttml.models.vit import ViT, ViTConfig, set_recording
 from ttml.models.vit.inputs import LAYOUT_FIELDS
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import cifar10  # noqa: E402
 import data  # noqa: E402
 import imagenet  # noqa: E402
 import remote_loader  # noqa: E402
 
-DATASETS = {"cifar10": cifar10.CIFAR10, "imagenet": imagenet.ImageNet}
 # Parameter storage (master weights). With float32, AdamW keeps fp32 params and moments and forward/backward run on
 # the params' bf16 view; in bf16, updates below half an ulp (weight decay, late small steps, beta2 decay) are lost.
 MASTER_DTYPES = {"float32": ttnn.DataType.FLOAT32, "bfloat16": ttnn.DataType.BFLOAT16}
@@ -78,7 +75,7 @@ def parse_args() -> argparse.Namespace:
     m.add_argument("--model", choices=MODELS, default="vit-ti/4")
     m.add_argument("--dropout", type=float, default=None, help="default: the model's (vit-ti/4 0.1, vit-s/16 0)")
     t = p.add_argument_group("training")
-    t.add_argument("--dataset", choices=DATASETS, default="cifar10")
+    t.add_argument("--dataset", choices=data.DATASETS, default="cifar10")
     t.add_argument("--data-dir", type=Path, default=None, help="dataset location (default: the dataset's own)")
     t.add_argument("--batch-size", type=int, default=128, help="per device and micro-batch")
     t.add_argument("--num-devices", type=int, default=1, help="> 1: data-parallel over a 1xN device mesh")
@@ -121,7 +118,7 @@ def parse_args() -> argparse.Namespace:
     t.add_argument(
         "--host-bf16",
         choices=HOST_BF16,
-        default=None,
+        default="loader",
         help="--input fp32: where a batch's float32 -> bfloat16 conversion runs (same values either way): loader "
         "(default) = in the loader workers (local or remote), which ship bfloat16 (half the bytes); ttnn = in the "
         "training process, inside the upload (Tensor.from_numpy: slow, as before)",
@@ -129,7 +126,7 @@ def parse_args() -> argparse.Namespace:
     t.add_argument(
         "--mixup-partner",
         choices=MIXUP_PARTNERS,
-        default=None,
+        default="device",
         help="the image mixed into each image: its predecessor on the same device (default; the only choice with "
         "--input uint8) or in the whole micro-batch (--input fp32: the pipeline before the uint8 input)",
     )
@@ -165,13 +162,8 @@ def parse_args() -> argparse.Namespace:
         p.error("--num-devices and --accum-steps must be >= 1")
     if args.read_threads < 1:
         p.error("--read-threads must be >= 1")
-    if args.input == "fp32":
-        args.host_bf16 = args.host_bf16 or "loader"
-        args.mixup_partner = args.mixup_partner or "device"
-    elif args.host_bf16 is not None or args.mixup_partner == "batch":
-        p.error("--host-bf16 and --mixup-partner batch apply to --input fp32 only")
-    else:
-        args.mixup_partner = "device"
+    if args.input == "uint8" and (args.host_bf16 == "ttnn" or args.mixup_partner == "batch"):
+        p.error("--host-bf16 ttnn and --mixup-partner batch need --input fp32")
     if args.loader_servers > 0 and args.loader_dir is None:
         p.error("--loader-servers needs --loader-dir")
     return args
@@ -210,8 +202,8 @@ class Devices:
     DP_AXIS = 1  # mesh (1, N): the data-parallel axis
     REDUCE_DTYPE = ttnn.DataType.FLOAT32  # the cross-device gradient sum; the average is cast back to bf16
 
-    def __init__(self, num_devices: int, input: str = "uint8", mixup_partner: str = "device") -> None:
-        self.n, self.input, self.mixup_partner = num_devices, input, mixup_partner
+    def __init__(self, num_devices: int, mixup_partner: str = "device") -> None:
+        self.n, self.mixup_partner = num_devices, mixup_partner
         self.ctx = ttml.autograd.AutoContext.get_instance()
         if self.n > 1:
             ttml.open_device_mesh(ttml.Mesh((1, self.n), ("_", "dp")))
@@ -227,10 +219,12 @@ class Devices:
         ttml.close_device_mesh()  # closes the device (and fabric) in both modes
 
     def to_device(self, pixels: np.ndarray, y: np.ndarray, lam: float = 1.0):
-        """Host batch (data.Batch inputs: uint8 pixel patches, labels) -> (float32 pixels, labels) on device, the
-        pixels mixed with weight lam if lam < 1. With N devices each gets len / N."""
+        """Host batch (data.Batch inputs, labels) -> (pixels, labels) on device. With N devices each gets len / N.
+
+        uint8 pixel patches (--input uint8) become float32 on the device, mixed with weight lam if lam < 1. Any other
+        dtype (--input fp32) is already normalized and mixed (lam is only for the loss) and is uploaded as bf16."""
         assert len(pixels) % self.n == 0, f"batch {len(pixels)} not divisible by {self.n} devices"
-        if self.input == "fp32":  # normalized and mixed in the loader (lam is only for the loss)
+        if pixels.dtype != np.uint8:
             if pixels.dtype == np.uint16:  # bfloat16 bits from the loader workers (--host-bf16 loader)
                 pixels = pixels.view(ml_dtypes.bfloat16)
             # A bfloat16 array is uploaded as is; a float32 one is converted by ttnn on the way (--host-bf16 ttnn).
@@ -431,54 +425,53 @@ def evaluate(model: ViT, devices: Devices, batches, config: ViTConfig) -> tuple[
     return loss_sum / total, correct / total
 
 
+def loader_spec(args: argparse.Namespace, config: ViTConfig, batch_size: int, train_split: str, eval_splits) -> dict:
+    """What data.make_loaders needs to build the run's loaders, as plain JSON (remote_loader.py sends it to the
+    servers)."""
+    host_float = args.input == "fp32"
+    return {
+        "dataset": args.dataset,
+        "data_dir": str(args.data_dir.resolve()) if args.data_dir else None,
+        "batch_size": batch_size,
+        "seed": args.seed,
+        "layout": {f: getattr(config, f) for f in LAYOUT_FIELDS},  # patchify's config
+        "host_float": host_float,  # normalize and mix in the loader workers
+        "bf16": host_float and args.host_bf16 == "loader",
+        "mix_groups": 1 if args.mixup_partner == "batch" else args.num_devices,  # host mixup: partners within a part
+        "read_threads": args.read_threads,
+        "splits": {
+            train_split: {"augment": not args.no_augment, "mixup": args.mixup},
+            **{s: {"augment": False, "mixup": 0.0} for s in eval_splits},
+        },
+    }
+
+
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
     micro_batch = args.batch_size * args.num_devices  # images per forward/backward over all devices
     global_batch = micro_batch * args.accum_steps  # images per optimizer step
 
-    dataset_cls = DATASETS[args.dataset]
+    dataset_cls = data.DATASETS[args.dataset]
     train_split, *eval_splits = dataset_cls.SPLITS
-    reads = {"read_threads": args.read_threads} if dataset_cls is imagenet.ImageNet else {}
-    train_set = dataset_cls(train_split, args.data_dir, **reads)
-    eval_sets = {split: dataset_cls(split, args.data_dir, **reads) for split in eval_splits}
+    train_set = dataset_cls(train_split, args.data_dir)
+    eval_sets = {split: dataset_cls(split, args.data_dir) for split in eval_splits}
     print(f"{args.dataset}: " + ", ".join(f"{s} {len(d)}" for s, d in {train_split: train_set, **eval_sets}.items()))
     model_args = MODELS[args.model] | ({} if args.dropout is None else {"dropout": args.dropout})
     config = ViTConfig(image_size=dataset_cls.IMAGE_SIZE, num_classes=dataset_cls.NUM_CLASSES,
                        pixel_mean=dataset_cls.MEAN, pixel_std=dataset_cls.STD, host_normalized=args.input == "fp32",
                        **model_args)  # fmt: skip
 
-    # Before the devices open (see data.Loader). split -> (dataset, augment, mixup)
-    splits = {
-        train_split: (train_set, not args.no_augment, args.mixup),
-        **{s: (d, False, 0.0) for s, d in eval_sets.items()},
-    }
-    mix_groups = 1 if args.mixup_partner == "batch" else args.num_devices  # --input fp32: mixup in the loader workers
+    # Before the devices open (see data.Loader).
+    spec = loader_spec(args, config, micro_batch, train_split, eval_splits)
     if args.loader_servers > 0:
-        spec = {
-            "dataset": args.dataset,
-            "data_dir": str(args.data_dir.resolve()) if args.data_dir else None,
-            "batch_size": micro_batch,
-            "seed": args.seed,
-            "layout": {f: getattr(config, f) for f in LAYOUT_FIELDS},  # patchify's config on the servers
-            "host_float": args.input == "fp32",
-            "mix_groups": mix_groups,
-            "bf16": args.host_bf16 == "loader",
-            "read_threads": args.read_threads,
-            "loaders": {s: {"split": s, "augment": aug, "mixup": mix} for s, (_, aug, mix) in splits.items()},
-        }
         loaders = remote_loader.connect(args.loader_dir, args.loader_servers, spec)
     else:
-        prepare = functools.partial(patchify, config=config)
-        if args.host_bf16 == "loader":
-            prepare = functools.partial(data.then_bf16, prepare)
-        loaders = {s: data.Loader(d, micro_batch, prepare, workers=args.loader_workers, seed=args.seed, augment=aug,
-                                  mixup=mix, host_float=args.input == "fp32", mix_groups=mix_groups)
-                   for s, (d, aug, mix) in splits.items()}  # fmt: skip
+        loaders = data.make_loaders(spec, args.loader_workers, args.loader_workers)
     train_loader = loaders[train_split]
     eval_loaders = {split: loaders[split] for split in eval_splits}
 
-    devices = Devices(args.num_devices, args.input, args.mixup_partner)
+    devices = Devices(args.num_devices, args.mixup_partner)
     ctx = devices.ctx
     try:
         model = ViT(config)

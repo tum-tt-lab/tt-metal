@@ -11,9 +11,10 @@ sees exactly the batches local workers would make (data.py: a batch is a pure fu
 
 Rendezvous through a shared directory (the sbatch uses <run dir>/loaders-<job id>):
 
-1. the trainer writes spec.json (connect()): dataset, batch size, seed, patch layout, and the loaders by name
-   (split, augment, mixup);
-2. each server (main() below) reads it, builds its loaders (their workers fork before any thread starts), listens
+1. the trainer writes spec.json (connect()): its loader spec (train_vit.loader_spec: dataset, batch size, seed,
+   patch layout, input format, and the splits with their augment and mixup);
+2. each server (main() below) reads it, builds its loaders with data.make_loaders, the same function local loading
+   uses (their workers fork before any thread starts), listens
    on an ephemeral port and writes server-<k>.addr ("host port");
 3. for each pass the trainer opens one connection per server and sends {token, loader, op, arg}; the server streams
    that pass's batches of its shard, then an end frame. Closing the connection abandons the pass.
@@ -22,8 +23,8 @@ Frames: an 8-byte length, a JSON header, then the raw bytes of the header's arra
 carry the job's LOADER_TOKEN (the sbatch draws it), so other users on the network can neither run code in the job nor
 read its data.
 
-numpy, torch and PIL only, no ttnn: the CPU nodes cannot import ttnn (built against a newer glibc). patchify comes from
-ttml/models/vit/inputs.py, loaded by path for the same reason.
+numpy, torch and PIL only, no ttnn: the CPU nodes cannot import ttnn (built against a newer glibc); data.py loads
+patchify from ttml/models/vit/inputs.py by path for the same reason.
 
 Server (normally started by train_vit.sbatch, once per CPU node):
     python remote_loader.py --dir RUN_DIR/loaders-JOB --rank K --world S [--host IP] [--workers N]
@@ -32,9 +33,7 @@ Server (normally started by train_vit.sbatch, once per CPU node):
 from __future__ import annotations
 
 import argparse
-import functools
 import hmac
-import importlib.util
 import json
 import os
 import queue
@@ -46,7 +45,6 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Iterator
 
 import numpy as np
@@ -55,7 +53,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data  # noqa: E402
 
 TOKEN_ENV = "LOADER_TOKEN"
-INPUTS_PY = Path(__file__).resolve().parents[2] / "ttml" / "ttml" / "models" / "vit" / "inputs.py"
 MAX_REQUEST = 1 << 16  # bytes; requests are small JSON objects
 _LEN = struct.Struct("!Q")
 
@@ -224,47 +221,10 @@ def connect(rendezvous: Path, servers: int, spec: dict, timeout: float = 900.0) 
         addrs.append((host, int(port)))
     print(f"remote loading: {servers} server(s) " + " ".join(f"{h}:{p}" for h, p in addrs)
           + f" (up after {time.time() - t0:.0f} s)", flush=True)  # fmt: skip
-    return {name: RemoteLoader(addrs, name, token) for name in spec["loaders"]}
+    return {name: RemoteLoader(addrs, name, token) for name in spec["splits"]}
 
 
 # ---------------------------------------------------------------- server side
-
-
-def _load_inputs_module():
-    """ttml/models/vit/inputs.py without importing the ttml package (which imports ttnn)."""
-    spec = importlib.util.spec_from_file_location("vit_inputs", INPUTS_PY)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def build_loaders(spec: dict, rank: int, world: int, workers: int, eval_workers: int, prefetch: int):
-    """The server's shard of every loader in spec. The first loader is the training one and gets `workers`."""
-    import cifar10
-    import imagenet
-
-    dataset_cls = {"cifar10": cifar10.CIFAR10, "imagenet": imagenet.ImageNet}[spec["dataset"]]
-    data_dir = Path(spec["data_dir"]) if spec["data_dir"] else None
-    prepare = functools.partial(_load_inputs_module().patchify, config=SimpleNamespace(**spec["layout"]))
-    if spec.get("bf16"):  # train_vit --input fp32 --host-bf16 loader
-        prepare = functools.partial(data.then_bf16, prepare)
-    reads = {"read_threads": spec["read_threads"]} if spec["dataset"] == "imagenet" and "read_threads" in spec else {}
-    loaders = {}
-    for i, (name, ls) in enumerate(spec["loaders"].items()):
-        loaders[name] = data.Loader(
-            dataset_cls(ls["split"], data_dir, **reads),
-            spec["batch_size"],
-            prepare,
-            workers=workers if i == 0 else eval_workers,
-            seed=spec["seed"],
-            augment=ls["augment"],
-            mixup=ls["mixup"],
-            shard=(rank, world),
-            prefetch=prefetch,
-            host_float=spec.get("host_float", False),  # train_vit --input fp32
-            mix_groups=spec.get("mix_groups", 1),  # and --mixup-partner
-        )
-    return loaders
 
 
 class Server:
@@ -350,7 +310,7 @@ def main() -> None:
         time.sleep(1.0)
     spec = json.loads(spec_path.read_text())
     t = time.time()
-    loaders = build_loaders(spec, args.rank, args.world, args.workers, args.eval_workers, args.prefetch)
+    loaders = data.make_loaders(spec, args.workers, args.eval_workers, (args.rank, args.world), args.prefetch)
     print(f"server {args.rank}: loaders {', '.join(loaders)} ready in {time.time() - t:.0f} s "
           f"({args.workers} training workers)", flush=True)  # fmt: skip
     Server(loaders, token, args.rank).serve(host, args.dir / f"server-{args.rank}.addr")

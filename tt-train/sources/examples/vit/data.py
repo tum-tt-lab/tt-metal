@@ -10,15 +10,28 @@ processes, ahead of the device. Batches stay uint8: the float work (normalizatio
 so the host does less work per image and batches cross shared memory and PCIe in a quarter of the bytes.
 An epoch's sample order and each batch's random draws are pure functions of (seed, epoch, batch index), so
 results do not depend on the number of workers and a resumed run sees the same batches.
+
+make_loaders builds a run's Loaders from its loader spec: in the training process (local loading) or on each
+remote loader server (remote_loader.py), so both make the same batches.
 """
 
 from __future__ import annotations
 
+import functools
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Iterator, NamedTuple, Protocol
 
 import ml_dtypes
 import numpy as np
 import torch
+
+import cifar10
+import imagenet
+
+DATASETS = {"cifar10": cifar10.CIFAR10, "imagenet": imagenet.ImageNet}
+INPUTS_PY = Path(__file__).resolve().parents[2] / "ttml" / "ttml" / "models" / "vit" / "inputs.py"
 
 
 class ImageDataset(Protocol):
@@ -40,7 +53,7 @@ class ImageDataset(Protocol):
 
 class Batch(NamedTuple):
     inputs: np.ndarray  # prepare(images): uint8 pixel patches, or with host_float normalized (and mixed) float32 ones
-    # (or their bfloat16 bits as uint16, data.then_bf16)
+    # (or their bfloat16 bits as uint16, then_bf16)
     labels: np.ndarray  # (B,) int
     lam: float  # mixup weight: the device mixes lam * image + (1 - lam) * a partner image; 1.0 without mixup
 
@@ -58,17 +71,12 @@ def normalize(images: np.ndarray, mean, std) -> np.ndarray:
     return (images.astype(np.float32) / 255.0 - mean) / std
 
 
-def to_bf16_bits(x: np.ndarray) -> np.ndarray:
-    """float32 -> bfloat16 as its uint16 bit patterns, rounded to nearest even like ttnn's own float32 -> bfloat16
-    conversion (so the device gets the same values). uint16, because torch and the remote loader's frames carry it;
-    train_vit's Devices.to_device views it as ml_dtypes.bfloat16 again."""
-    return x.astype(ml_dtypes.bfloat16).view(np.uint16)
-
-
 def then_bf16(prepare: Callable[[np.ndarray], np.ndarray], images: np.ndarray) -> np.ndarray:
-    """prepare(images) as bfloat16 bits (to_bf16_bits): batch preparation that also does the host's float32 -> bfloat16
-    conversion in the loader workers. Use as functools.partial(then_bf16, prepare)."""
-    return to_bf16_bits(prepare(images))
+    """prepare(images), converted float32 -> bfloat16 in the loader worker (train_vit --host-bf16 loader). Rounds to
+    nearest even like ttnn's own conversion, so the device gets the same values. Returned as the uint16 bit patterns,
+    which torch and the remote loader's frames can carry; train_vit's Devices.to_device views them as bfloat16 again.
+    Use as functools.partial(then_bf16, prepare)."""
+    return prepare(images).astype(ml_dtypes.bfloat16).view(np.uint16)
 
 
 class _Batches(torch.utils.data.Dataset):
@@ -177,3 +185,41 @@ class Loader:
         self._items.items = items[k::n]
         for inputs, labels, lam in self._loader:
             yield Batch(inputs.numpy(), labels.numpy(), float(lam))
+
+
+def _patchify() -> Callable:
+    """ttml/models/vit/inputs.py's patchify, loaded by path: importing the ttml package would import ttnn, which the
+    remote loader servers cannot (remote_loader.py)."""
+    spec = importlib.util.spec_from_file_location("vit_inputs", INPUTS_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.patchify
+
+
+def make_loaders(
+    spec: dict, workers: int, eval_workers: int, shard: tuple[int, int] = (0, 1), prefetch: int = 2
+) -> dict[str, Loader]:
+    """A Loader per split of a run's loader spec (train_vit.loader_spec); the first split is trained on and gets
+    `workers` worker processes, the others `eval_workers`. shard and prefetch: see Loader."""
+    dataset_cls = DATASETS[spec["dataset"]]
+    data_dir = Path(spec["data_dir"]) if spec["data_dir"] else None
+    reads = {"read_threads": spec["read_threads"]} if dataset_cls is imagenet.ImageNet else {}
+    prepare = functools.partial(_patchify(), config=SimpleNamespace(**spec["layout"]))
+    if spec["bf16"]:
+        prepare = functools.partial(then_bf16, prepare)
+    return {
+        split: Loader(
+            dataset_cls(split, data_dir, **reads),
+            spec["batch_size"],
+            prepare,
+            workers=workers if i == 0 else eval_workers,
+            seed=spec["seed"],
+            augment=s["augment"],
+            mixup=s["mixup"],
+            shard=shard,
+            prefetch=prefetch,
+            host_float=spec["host_float"],
+            mix_groups=spec["mix_groups"],
+        )
+        for i, (split, s) in enumerate(spec["splits"].items())
+    }
