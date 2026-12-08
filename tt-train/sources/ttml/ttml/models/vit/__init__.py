@@ -10,8 +10,8 @@ Design (chosen to keep every tensor tile friendly and avoid ops without autograd
   stride-P conv in the paper. The input is prepared by :func:`patchify`.
 - Input: raw pixel values (0..255) as float32, e.g. a uint8 batch typecast on the device (4x fewer bytes over PCIe
   than float32, and the host does no float work). The model normalizes them in float32 with ``pixel_mean`` /
-  ``pixel_std``, pads the token rows and casts to bf16 (:meth:`ViT.input_tokens`). With ``host_normalized`` the
-  input is instead already normalized on the host (bf16), and the model only pads the token rows.
+  ``pixel_std``, pads the token rows and casts to bf16 (:meth:`ViT.input_tokens`). With ``input_normalized`` the
+  input is instead already normalized before the upload (bf16), and the model only pads the token rows.
 - Pooling (``pool``):
     - ``"cls"``: token row 0 of the input is all zeros, so after the patch Linear it equals
       ``bias + pos[0]``, a free learnable vector, the same as ``cls + pos[0]`` in the paper.
@@ -88,8 +88,9 @@ class ViTConfig:
     # per-channel input normalization, in [0, 1] pixel units: (pixel / 255 - mean) / std
     pixel_mean: tuple[float, ...] = (0.5, 0.5, 0.5)
     pixel_std: tuple[float, ...] = (0.5, 0.5, 0.5)
-    # True: the input is already normalized on the host (bf16 patches); input_tokens only pads (pixel_mean/std unused)
-    host_normalized: bool = False
+    # True: the input is already normalized before the upload (bf16 patches); input_tokens only pads (pixel_mean/std
+    # unused)
+    input_normalized: bool = False
 
     def __post_init__(self) -> None:
         if self.image_size % self.patch_size != 0:
@@ -269,11 +270,11 @@ class ViT(AbstractModuleBase):
         (B, 1, padded_seq_len, patch_dim).
 
         Normalizes in float32 and rounds once to bf16, like a host-side float32 normalization; padding rows are zero.
-        With config.host_normalized the input is already the normalized bf16 (B, 1, seq_len, patch_dim) and is only
+        With config.input_normalized the input is already the normalized bf16 (B, 1, seq_len, patch_dim) and is only
         padded.
         """
         pad = [(0, 0), (0, 0), (0, self.config.padded_seq_len - self.config.seq_len), (0, 0)]
-        if self.config.host_normalized:
+        if self.config.input_normalized:
             return ttnn.pad(pixels.get_value(), pad, 0.0)
         native = ttml.autograd.PreferredPrecision.NATIVE  # float32; the default get_value() is the bf16 view
         x, scale, shift = (t.get_value(native) for t in (pixels, self.input_scale.tensor, self.input_shift.tensor))

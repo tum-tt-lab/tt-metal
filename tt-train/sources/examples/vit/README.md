@@ -189,35 +189,33 @@ loader is not the bottleneck:
 With remote loading the run is device-bound (no data wait, 4105 img/s in every interval): 90 epochs in ~7.7 h. The
 concurrent reads only matter for local loading; the CPU nodes' many workers already overlap their reads.
 
-### Both input pipelines: `--input`, `--host-bf16`, `--mixup-partner`, `--read-threads`
+### From the original pipeline to this one, step by step: `--input`, `--bf16-in`, `--read-threads`
 
-The fp32 pipeline (before the uint8 input) is still available, and each difference between the two can be switched
-on its own, so a change can be measured in isolation:
+The original pipeline is still available, so each optimization can be measured on its own:
 
-- `--input uint8` (default): uint8 batches; the device normalizes, mixes and pads them.
-- `--input fp32`: the loader workers normalize and mix in float32; the batch is uploaded as bf16 and the model only
-  pads it (`ViTConfig.host_normalized`).
-- `--host-bf16 {loader,ttnn}` (`--input fp32`): where the float32 -> bf16 conversion runs, with identical results.
-  `loader` (default): in the loader workers, which then ship bf16 (half the bytes). `ttnn`: in the training process,
-  inside `Tensor.from_numpy`, whose element-by-element conversion takes ~310 ms per 1024-image batch on one thread
-  and holds the GIL (as before; ml_dtypes does the same conversion in ~100 ms).
-- `--mixup-partner {device,batch}`: the image mixed into each image is its predecessor on the same device (default,
-  and the only choice with uint8, which mixes on the device) or in the whole micro-batch (`--input fp32` only, as
-  before). With `device`, fp32 and uint8 do the same math and differ only in rounding.
-- `--read-threads N` (default 16): ImageNet JPEG reads in flight per loader worker; 1 reads one at a time.
+- `--input uint8` (default): uint8 batches; the device normalizes, mixes (partner: the predecessor on the same device)
+  and pads them. `--input fp32`: the loader workers normalize and mix in float32 (partner: the predecessor in the whole
+  micro-batch), as originally; the batch is uploaded as bf16 and the model only pads it (`ViTConfig.input_normalized`).
+- `--bf16-in {loader,trainer}` (`--input fp32`): which process converts the batch float32 -> bf16, with identical
+  results. `loader` (default): the loader workers, on the CPU nodes with remote loading; they ship bf16 (half the
+  bytes). `trainer`: the training process, always on the Galaxy host, inside `Tensor.from_numpy`, whose
+  element-by-element conversion takes ~310 ms per 1024-image batch on one thread (as originally).
+- `--read-threads N` (default 16): ImageNet JPEG reads in flight per loader worker; 1 reads one at a time (as
+  originally).
+- `LOADER_NODES=0 submit_vit.sh ...`: local loading on the Galaxy host instead of a dc-cpu node.
 
-`--input fp32 --host-bf16 ttnn --mixup-partner batch` is the fp32 pipeline as it was. 8 chips, remote loading (1
-CPU node x 8 servers), 400 steps, seed 42, one run at a time (2026-12-07); img/s over steps 100-400:
+8 chips, ViT-S/16 recipe, 400 steps (2026-12-08, one run at a time; img/s over steps 100-400):
 
-| arguments | img/s | data wait | losses |
+| step | arguments | img/s | data wait |
 |---|---|---|---|
-| `--input fp32 --host-bf16 ttnn --mixup-partner batch` | 2277 | 11% | identical to the fp32 pipeline before |
-| `--input fp32 --mixup-partner batch` | 3961 | 7% | identical to the row above |
-| `--input fp32` | 3973 | 3% | within rounding of uint8 |
-| `--input uint8` (default) | 4107 | 0% | identical to the uint8 pipeline before |
-| `--input uint8 --read-threads 1` | 4106 | 0% | identical to the row above |
+| 1. original pipeline | `LOADER_NODES=0`, `--input fp32 --bf16-in trainer --read-threads 1` | 758 | 70% |
+| 2. + remote loading | `--input fp32 --bf16-in trainer` | 2393 | 9% |
+| 3. + bf16 conversion in the loaders | `--input fp32` | 3975 | 2% |
+| 4. + uint8 input | (defaults) | 4105 | 0% |
 
-The fp32 pipeline was limited by ttnn's bf16 conversion in the training process; converted in the loader it gets
-within ~3% of uint8, which also moves 2.3x fewer bytes (more important with more chips). Concurrent reads do not
-matter with remote loading (many workers already overlap their reads); with local loading they took uint8 from 1959
-to 3328 img/s (input pipeline benchmark above).
+Steps 2 and 3 give the same losses as the original pipeline, step for step (seed 42); step 1 ran with an unused seed
+(1208), since local loading is limited by GPFS reads and seed 42's images were in GPFS's cache. Step 4 trains the same
+but is not bit-identical (on-device rounding, mixup partners per device). The original pipeline was limited first by
+loading (step 1: 70% data wait), then by the single-threaded bf16 conversion in the training process (step 2). uint8
+gains another ~3% at 8 chips and moves 2.3x fewer bytes than bf16, which matters more with more chips. Concurrent
+reads matter for local loading (uint8: 1959 -> 3328 img/s, benchmark above); remote loading has workers to spare.
