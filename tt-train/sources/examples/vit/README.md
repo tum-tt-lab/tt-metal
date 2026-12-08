@@ -12,6 +12,7 @@ several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 Im
 | `cifar10.py` | CIFAR-10 (in memory), crop/flip augmentation; run it directly to download |
 | `imagenet.py` | ImageNet-1k (packed), minival split, the paper's augmentation; run it directly to download and pack |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips); logs to CSV and offline wandb |
+| `profile_vit.py`, `summarize_profile.py`, `profile_vit.sbatch` | device profile of a training step, summarized in `profiles/` |
 
 ## Model
 
@@ -123,3 +124,16 @@ held out) and `val`. Known differences from big_vision:
 Speed (jrc0950, one epoch = 1238 steps, earlier version of this pipeline): 39 min on 1 chip (544
 img/s), 12.7 min on 8 chips (1716 img/s). The 8-chip run is CPU-bound at `-c 8`: `train/data_wait`
 was ~23%.
+
+## Profiling
+
+```bash
+# needs a profiler build (jureca/build.sbatch without --disable-profiler); from the repo root:
+sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/profile_vit.sbatch    # ViT-S/16, batch 128
+MODEL=vit-ti/4 BS=128 ARGS="--dataset cifar10" sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/profile_vit.sbatch
+```
+
+The job times a training step without the profiler, then profiles a few steps under tracy (synthetic data,
+the same step as `train_vit.py`) and writes `profiles/<model>-b<batch>.md` (summary by phase, op kind, block
+zone and top ops), `.csv` (all op groups) and `.trace.json` (one step, open in https://ui.perfetto.dev).
+The raw tracy output (GBs) stays in `$TT_BASE/profiles/<job id>/`.
