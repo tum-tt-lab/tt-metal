@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""CIFAR-10 (binary version) loading and numpy augmentation.
+"""CIFAR-10 (binary version), held in memory, with random crop + flip augmentation.
 
 Format: https://www.cs.toronto.edu/~kriz/cifar.html ("CIFAR-10 binary version").
 Each record is 1 label byte followed by 3072 bytes of a 3x32x32 image in CHW order.
@@ -18,8 +18,6 @@ from pathlib import Path
 import numpy as np
 
 URL = "https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz"
-MEAN = np.array([0.4914, 0.4822, 0.4465], dtype=np.float32).reshape(1, 3, 1, 1)
-STD = np.array([0.2470, 0.2435, 0.2616], dtype=np.float32).reshape(1, 3, 1, 1)
 RECORD = 1 + 3 * 32 * 32
 
 
@@ -40,28 +38,6 @@ def download(data_dir: Path) -> None:
     print(f"extracted to {data_dir}")
 
 
-def _read(files: list[Path]) -> tuple[np.ndarray, np.ndarray]:
-    raw = np.concatenate([np.fromfile(f, dtype=np.uint8).reshape(-1, RECORD) for f in files])
-    return raw[:, 1:].reshape(-1, 3, 32, 32), raw[:, 0].astype(np.uint32)
-
-
-def load(data_dir: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return x_train (50000, 3, 32, 32) uint8, y_train (50000,), x_test (10000, ...), y_test (10000,)."""
-    if not (data_dir / "data_batch_1.bin").exists():
-        raise FileNotFoundError(
-            f"CIFAR-10 not found in {data_dir}. On a node with internet run:\n"
-            f"  python tt-train/sources/examples/vit/dataset.py --data-dir {data_dir}"
-        )
-    x_train, y_train = _read([data_dir / f"data_batch_{i}.bin" for i in range(1, 6)])
-    x_test, y_test = _read([data_dir / "test_batch.bin"])
-    return x_train, y_train, x_test, y_test
-
-
-def normalize(x: np.ndarray) -> np.ndarray:
-    """uint8 (B, 3, 32, 32) -> float32, per-channel standardised."""
-    return (x.astype(np.float32) / 255.0 - MEAN) / STD
-
-
 def augment(x: np.ndarray, rng: np.random.Generator, pad: int = 4) -> np.ndarray:
     """Random crop (zero pad `pad`, crop back to 32x32) + random horizontal flip, on uint8 (B, 3, 32, 32)."""
     B, _, H, W = x.shape
@@ -79,6 +55,36 @@ def augment(x: np.ndarray, rng: np.random.Generator, pad: int = 4) -> np.ndarray
     flip = rng.random(B) < 0.5
     out[flip] = out[flip, :, :, ::-1]
     return out
+
+
+class CIFAR10:
+    """The train (50000) or test (10000) split; implements data.ImageDataset."""
+
+    MEAN = (0.4914, 0.4822, 0.4465)
+    STD = (0.2470, 0.2435, 0.2616)
+    IMAGE_SIZE = 32
+    NUM_CLASSES = 10
+    SPLITS = ("train", "test")
+
+    def __init__(self, split: str, data_dir: Path | None = None) -> None:
+        if split not in self.SPLITS:
+            raise ValueError(f"split {split!r}, expected one of {self.SPLITS}")
+        data_dir = data_dir or default_data_dir()
+        if not (data_dir / "data_batch_1.bin").exists():
+            raise FileNotFoundError(
+                f"CIFAR-10 not found in {data_dir}. On a node with internet run:\n"
+                f"  python tt-train/sources/examples/vit/cifar10.py --data-dir {data_dir}"
+            )
+        names = [f"data_batch_{i}.bin" for i in range(1, 6)] if split == "train" else ["test_batch.bin"]
+        raw = np.concatenate([np.fromfile(data_dir / f, dtype=np.uint8).reshape(-1, RECORD) for f in names])
+        self.x, self.y = raw[:, 1:].reshape(-1, 3, 32, 32), raw[:, 0]
+
+    def __len__(self) -> int:
+        return len(self.y)
+
+    def load(self, indices: np.ndarray, rng: np.random.Generator | None) -> tuple[np.ndarray, np.ndarray]:
+        x = self.x[indices]
+        return (x if rng is None else augment(x, rng)), self.y[indices]
 
 
 if __name__ == "__main__":
