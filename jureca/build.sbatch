@@ -38,7 +38,7 @@ uv pip install cmake ninja wandb
 
 # 3) build
 ./build_metal.sh --toolchain-path $TT_METAL_HOME/jureca/clang-toolchain.cmake \
-    --without-distributed --disable-profiler --build-tt-train --cpm-source-cache $CPM_SOURCE_CACHE
+    --without-distributed --build-tt-train --cpm-source-cache $CPM_SOURCE_CACHE
 
 # 4) RHEL installs to lib64/, but tt-metal's RPATHs expect lib/
 (cd build_Release && for f in lib64/*; do b=$(basename $f); [ -e lib/$b ] || ln -s ../lib64/$b lib/$b; done)

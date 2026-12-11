@@ -14,6 +14,7 @@ several chips of the Blackhole Galaxy: ViT-Tiny on CIFAR-10, and the ViT-S/16 Im
 | `imagenet.py` | ImageNet-1k (packed), minival split, the paper's augmentation; run it directly to download and pack |
 | `train_vit.sbatch` | JURECA eval-ttbh job (1 chip, or `NDEV=N` chips, optionally with CPU nodes for loading); logs to CSV and offline wandb |
 | `submit_vit.sh` | submits `train_vit.sbatch` with remote loading on a dc-cpu node (the default for ImageNet; `LOADER_NODES=0`: local) |
+| `profile_vit.py`, `summarize_profile.py`, `profile_vit.sbatch` | device profile of a training step, summarized in `profiles/` |
 
 ## Model
 
@@ -219,3 +220,16 @@ but is not bit-identical (on-device rounding, mixup partners per device). The or
 loading (step 1: 70% data wait), then by the single-threaded bf16 conversion in the training process (step 2). uint8
 gains another ~3% at 8 chips and moves 2.3x fewer bytes than bf16, which matters more with more chips. Concurrent
 reads matter for local loading (uint8: 1959 -> 3328 img/s, benchmark above); remote loading has workers to spare.
+
+## Profiling
+
+```bash
+# needs a profiler build (jureca/build.sbatch without --disable-profiler); from the repo root:
+sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/profile_vit.sbatch    # ViT-S/16, batch 128
+MODEL=vit-ti/4 BS=128 ARGS="--dataset cifar10" sbatch -o $TT_BASE/logs/%x-%j.log tt-train/sources/examples/vit/profile_vit.sbatch
+```
+
+The job times a training step without the profiler, then profiles a few steps under tracy (synthetic data,
+the same step as `train_vit.py`) and writes `profiles/<model>-b<batch>.md` (summary by phase, op kind, block
+zone and top ops), `.csv` (all op groups) and `.trace.json` (one step, open in https://ui.perfetto.dev).
+The raw tracy output (GBs) stays in `$TT_BASE/profiles/<job id>/`.
