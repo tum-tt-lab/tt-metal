@@ -1,0 +1,48 @@
+"""Evaluation: Section 4 of math_draft.md."""
+
+import numpy as np
+from ttml.common.utils import no_grad
+
+import chips
+from dataset import rho
+from model import h
+from plan import planned
+from theta import C
+
+
+@planned
+def predict(u, theta):  # the logits of x = rho(tau_0(u)), without mixup
+    return h(rho("rho", u), theta)
+
+
+def accuracy(y_hat, y):  # (20)
+    return (y_hat.argmax(axis=1) == y).mean()
+
+
+def cross_entropy(y_hat, y):
+    """The mean of -log p_y, computed on the host in 32 bits."""
+    z = y_hat - y_hat.max(axis=1, keepdims=True)
+    log_p = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+    return float(-log_p[np.arange(len(y)), y].mean())
+
+
+def logits(y_hat):
+    """The logits from the chips as an array with one row per image."""
+    return chips.to_host(y_hat).astype(np.float32).reshape(-1, C)
+
+
+def evaluate(S_eval, theta, max_batches=0):
+    """The accuracy (20) and the mean loss on one evaluation set. A last batch that cannot be shared out evenly
+    over the chips is filled up with its first image; the logits of the filling are dropped."""
+    correct, loss_sum, total = 0.0, 0.0, 0
+    with no_grad():
+        for b in S_eval.in_order(max_batches):
+            u, y = b.inputs, b.labels
+            filling = -len(y) % chips.R
+            if filling:
+                u = np.concatenate([u, np.repeat(u[:1], filling, axis=0)])
+            y_hat = logits(predict(u, theta))[: len(y)]
+            correct += accuracy(y_hat, y) * len(y)
+            loss_sum += cross_entropy(y_hat, y) * len(y)
+            total += len(y)
+    return correct / total, loss_sum / total
