@@ -2,7 +2,7 @@
 
 One row is one step of the plan in one direction. Under each row, the second level lists all operations of the step, in the order they run. All numbers are for one micro-batch on one chip, summed over the calls of the step.
 
-The examples are from `fc1` backward in Hassan's profile of 8 December (job 15976116, old training code).
+The examples are from `fc1` backward (job 15976116, old training code).
 
 ## Above the rows
 

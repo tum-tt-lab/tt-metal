@@ -16,18 +16,19 @@ from plan import planned, step
 from theta import D
 
 EPOCHS = 90
+WARMUP = 10**4  # updates in which eta rises, (19)
 
 
 @planned
-def update(theta, eta_t):
+def update(theta, optimizer, eta_t):
     g = clip("clip", mean("mean", theta))  # (16), (17)
-    return adamw("adamw", theta, g, eta_t)  # (18)
+    return adamw("adamw", theta, optimizer, g, eta_t)  # (18)
 
 
 def eta(t):  # (19)
-    if t <= 10**4:
-        return 1e-3 * (t - 1) / 10**4
-    return 1e-3 * 0.5 * (1 + math.cos(math.pi * (t - 1 - 10**4) / (EPOCHS * E - 10**4)))
+    if t <= WARMUP:
+        return 1e-3 * (t - 1) / WARMUP
+    return 1e-3 * 0.5 * (1 + math.cos(math.pi * (t - 1 - WARMUP) / (EPOCHS * E - WARMUP)))
 
 
 @step
@@ -38,23 +39,44 @@ def mean(theta):  # (16): over the R chips here; over the A micro-steps by the f
 
 @step
 def clip(g):  # (17)
-    ttml.core.clip_grad_norm(g, 1.0, 2.0, False)
+    global _norm, _inspect
+    if _inspect is not None:
+        _inspect, inspect = None, _inspect
+        inspect(g)
+    _norm = ttml.core.clip_grad_norm(g, 1.0, 2.0, False)  # scales g in place; returns the norm before the scaling
     return g
 
 
+_norm = _inspect = None
+
+
+def inspect_gradient(inspect):
+    """inspect(g) is called once, with g_t before the next clipping: for the diagnostics. Not called if a change has
+    replaced clip."""
+    global _inspect
+    _inspect = inspect
+
+
+def last_grad_norm():
+    """The norm of g_t before the clipping, for the log. None if a change has replaced clip."""
+    global _norm
+    norm, _norm = _norm, None
+    return None if norm is None else float(chips.to_host(norm).max())  # the same on every chip
+
+
 @step
-def adamw(theta, g, eta_t):  # (18)
-    theta.moments.set_lr(eta_t)
-    theta.moments.step()
+def adamw(theta, optimizer, g, eta_t):  # (18): ttml's AdamW computes it; g is already in theta
+    optimizer.set_lr(eta_t)
+    optimizer.step()
     for p in theta.blocks:  # the key part of b_qkv stays 0 (Section 2.1)
         p.qkv.b.assign(ttml.autograd.Tensor(ttnn.multiply(p.qkv.b.get_value(NATIVE), no_key()), False))
-    theta.moments.zero_grad()  # the next batch starts from the gradient 0
+    optimizer.zero_grad()  # the next batch starts from the gradient 0
     return theta
 
 
-def start_moments(theta):
-    """kappa_0 = nu_0 = 0 of (18): ttml's AdamW, which holds the two moments of every parameter.
-    The weight decay delta is 0.1 for the weights W and 0 for b, gamma and beta."""
+def init_optimizer(theta):
+    """ttml's AdamW for (18). It holds the moments kappa and nu of every parameter, which start at 0, and the
+    number t of updates. The weight decay delta is 0.1 for the weights W and 0 for b, gamma and beta."""
     return ttml.optimizers.create_optimizer(
         {"type": "AdamW", "lr": 0.0, "beta1": 0.9, "beta2": 0.999, "epsilon": 1e-8, "weight_decay": 0.1,
          "param_groups": [{"modules": ["bias", "gamma", "beta"], "weight_decay": 0.0}]}, theta.params)  # fmt: skip

@@ -9,6 +9,7 @@ Rules for a change file:
   parameter bundle of fc1. It computes with ttnn on .get_value() and returns ttnn tensors.
 - backward(ctx, ...) gets the gradient of each result and returns one gradient per argument of forward; for a
   bundle a dict such as {"W": ..., "b": ...}.
+- A change for steps without a gradient (upload, mixup, rho, mean, clip, adamw) has only a forward.
 """
 
 import ttml

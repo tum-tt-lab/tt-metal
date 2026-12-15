@@ -5,7 +5,9 @@ at the right of the equation in math_draft.md, and it is the row of the map (age
 
     @step                   marks the baseline of a kind of step: the function that runs if no change claims the step.
     @replaces("fc1 gelu")   marks a class in a change file. It claims every place where these steps follow each other,
-                            and brings its own forward and backward for them.
+                            and brings its own forward and backward for them. Where no gradient flows (upload,
+                            mixup and rho, which come before the first parameter, and the update steps mean, clip
+                            and adamw) only its forward is used.
     @planned                marks a function that is built from steps (objective, predict, update).
 
 When a planned function is called, its steps are first only listed (part 1). Then every run of steps that a change
@@ -18,8 +20,10 @@ import inspect
 import runpy
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import ttml
+import ttnn
 from ttml.common.profiler_utils import profiler_marker, profiler_marker_end, profiler_marker_start
 
 from theta import Bundle
@@ -29,7 +33,7 @@ PLANNED = []  # the planned functions; filled by @planned
 CLAIMS = []  # (step names, change class, file name); filled by use_changes
 PLANS = {}  # the plans made so far
 ZONES = False  # True: a profiler zone around every entry, named by its label (the times of the map)
-values = {}  # every value of the last run by its name, such as values["cls#0"]: the logits
+values = {}  # the values of the last run of each planned function by name: values["objective"]["cls#0"] is the logits
 
 
 # ----------------------------------------------------------------------------------------- 1. list the steps
@@ -89,7 +93,7 @@ class Entry:
 
 def replaces(*runs):
     def mark(change):
-        change.replaces = [run.split() for run in runs]
+        change.claims = [run.split() for run in runs]
         return change
 
     return mark
@@ -99,7 +103,7 @@ def use_changes(paths, theta):
     """Reads the change files. A later file wins where two files claim the same step."""
     for path in paths:
         for change in runpy.run_path(str(path)).values():
-            for run in getattr(change, "replaces", ()):
+            for run in getattr(change, "claims", ()) if isinstance(change, type) else ():  # the marked classes
                 CLAIMS.append((run, change, f"{Path(path).name}:{change.__name__}"))
     PLANS.clear()
     names = [[s.name for s in list_steps(fn, theta)[0]] for fn in PLANNED]
@@ -166,14 +170,13 @@ def planned(fn):
         key = (fn.__name__, id(given.get("theta")))
         if key not in PLANS:
             steps, output = list_steps(fn, given.get("theta"))
-            PLANS[key] = make_plan(steps, output), output
-        plan, output = PLANS[key]
-        values.clear()
-        values.update(given)
+            PLANS[key] = make_plan(steps, output), output, given.get("theta")  # theta is kept: its id stays its own
+        plan, output, _ = PLANS[key]
+        mine = values[fn.__name__] = dict(given)  # kept until fn runs again, for the log
         for e in plan:
-            outs = run_entry(e, [values[a.name] if isinstance(a, Value) else a for a in e.args])
-            values.update(zip([v.name for v in e.outs], outs))
-        return values[output.name]
+            outs = run_entry(e, [mine[a.name] if isinstance(a, Value) else a for a in e.args])
+            mine.update(zip([v.name for v in e.outs], outs))
+        return mine[output.name]
 
     PLANNED.append(fn)
     return run
@@ -185,8 +188,12 @@ def run_entry(e, args):
             args = zone_start(e.label, args)
         if e.origin == "baseline":
             outs = e.run(*args)
-        else:
+        elif any(t.get_requires_grad() for t in tensors(args)):  # a gradient flows through this entry
+            if not hasattr(e.run, "backward"):
+                raise RuntimeError("a gradient flows through these steps, so the change needs a backward")
             outs = Change.apply(e.run, args, *tensors(args))
+        else:  # no gradient flows (before the first parameter, the update): only the forward of the change runs
+            outs = without_gradient(e.run.forward(SimpleNamespace(), *args))
         outs = outs if isinstance(outs, tuple) else (outs,)
         if ZONES:
             outs = zone_end(e.label, outs)
@@ -203,7 +210,7 @@ class Change(ttml.autograd.Function):
 
     @staticmethod
     def forward(ctx, change, args, *flat):
-        ctx.change, ctx.args = change, args
+        ctx._change, ctx._args = change, args  # for backward below; the change file must not use these two names
         outs = change.forward(ctx, *args)
         if any(is_tensor(o) for o in (outs if isinstance(outs, tuple) else (outs,))):
             raise RuntimeError("forward returned a ttml tensor. It must compute with ttnn on .get_value() and return "
@@ -214,15 +221,21 @@ class Change(ttml.autograd.Function):
     def backward(ctx, *grads):
         """The change returns one gradient per argument (for a bundle a dict such as {"W": ..., "b": ...});
         ttml wants one per tensor of flat."""
-        per_argument = ctx.change.backward(ctx, *grads)
+        per_argument = ctx._change.backward(ctx, *grads)
         per_argument = per_argument if isinstance(per_argument, tuple) else (per_argument,)
         out = []
-        for a, g in zip(ctx.args, per_argument):
+        for a, g in zip(ctx._args, per_argument):
             if is_tensor(a):
                 out.append(g)
             if isinstance(a, Bundle):
                 out += [None if g is None else g.get(field) for field, _ in a.items()]
         return tuple(out)
+
+
+def without_gradient(outs):
+    """The ttnn tensors among the results as ttml tensors without a gradient; every other result as it is."""
+    outs = outs if isinstance(outs, tuple) else (outs,)
+    return tuple(ttml.autograd.Tensor(o, False) if isinstance(o, ttnn.Tensor) else o for o in outs)
 
 
 def is_tensor(x):

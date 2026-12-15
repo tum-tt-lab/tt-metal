@@ -72,3 +72,23 @@ The user decides, designs the tests and reviews. Agents do not change the tests.
 - [ ] start the loop
 
 ## Next Steps for me
+
+
+
+# Implementation
+A short summery to get to know the organisation of this implementation:
+
+1. @step over a function stores it in a table as the baseline,
+    and gives its name to a new function that only writes "this step, with these arguments" into a list.
+
+2. @planned over a function runs it once with placeholders to get this list, turns the list into a plan,
+  and from then on every call runs the plan entry by entry with the real tensors.
+
+3. @replaces("fc1 gelu") over a class marks it as a change; when the plan is made,
+    every place where these steps follow each other becomes one entry that calls the class,
+    with the inputs of these steps from outside as arguments.
+
+4. A baseline step goes backward by itself, because its ttml operation holds both directions;
+    a change computes with ttnn and so brings its own backward, which the adapter Change registers with ttml.
+
+**How a change gets in.** An agent's change is one new file in `changes/`, and the run gets the list of change files: `python train.py --changes changes/001_fc1_gelu.py ...`. `plan.use_changes` reads the files and checks every claim; no other file is edited. An accepted change is a file that stays in the list, a rejected one is left out. This only works while a change stays inside its own file, so tt-lang is the lowest level an agent may go to. With ttnn calls and tt-lang kernels, everything a change needs is Python in its file: a tt-lang kernel is compiled at run time and belongs to this change only. An edit of the C++ below (a ttnn kernel, ttml) would need a rebuild of tt-metal, could not be switched on and off with `--changes`, would change every step that uses this code and not only the claimed one, and two agents could not work at the same time because they share one build.

@@ -4,15 +4,16 @@ import numpy as np
 from ttml.common.utils import no_grad
 
 import chips
-from dataset import rho
+import plan
+from dataset import upload
 from model import h
 from plan import planned
 from theta import C
 
 
 @planned
-def predict(u, theta):  # the logits of x = rho(tau_0(u)), without mixup
-    return h(rho("rho", u), theta)
+def predict(x, theta):  # the logits of an input x, without mixup
+    return h(upload("upload", x), theta)
 
 
 def accuracy(y_hat, y):  # (20)
@@ -37,12 +38,13 @@ def evaluate(S_eval, theta, max_batches=0):
     correct, loss_sum, total = 0.0, 0.0, 0
     with no_grad():
         for b in S_eval.in_order(max_batches):
-            u, y = b.inputs, b.labels
+            x, y = b.inputs, b.labels
             filling = -len(y) % chips.R
             if filling:
-                u = np.concatenate([u, np.repeat(u[:1], filling, axis=0)])
-            y_hat = logits(predict(u, theta))[: len(y)]
+                x = np.concatenate([x, np.repeat(x[:1], filling, axis=0)])
+            y_hat = logits(predict(x, theta))[: len(y)]
             correct += accuracy(y_hat, y) * len(y)
             loss_sum += cross_entropy(y_hat, y) * len(y)
             total += len(y)
+    plan.values.pop("predict", None)  # do not keep the values of the last batch on the chips during the training
     return correct / total, loss_sum / total

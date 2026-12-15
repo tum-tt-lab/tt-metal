@@ -1,4 +1,4 @@
-from steps import add, attention, gelu, layernorm, linear, pool, tanh
+from steps import add, attention, gelu, layernorm, linear, pool, rho, tanh
 
 
 def block(Z, p):  # (6)
@@ -10,7 +10,7 @@ def block(Z, p):  # (6)
 
 
 def h(x, theta):
-    Z = add("pos", linear("embed", x, theta.embed), theta.T)  # (5)
+    Z = add("pos", linear("embed", rho("rho", x), theta.embed), theta.T)  # (5)
     for p in theta.blocks:  # 12 blocks
         Z = block(Z, p)
     f = pool("pool", layernorm("ln", Z, theta.ln))  # (7), first line

@@ -4,14 +4,14 @@ This page describes the training of ViT-S/16 on ImageNet-1k with the recipe of B
 
 ## 1. ERM Formulation
 
-**Data.** The raw data are $N = 1\thinspace 268\thinspace 355$ ImageNet photos $u_i$ with classes $y_i \in \lbrace 1, \dots, C \rbrace$, $C = 1000$; as in the paper, this is 99% of the official training set. Each photo $u_i$ is turned into the model input $x_i$ in two steps.
+**Data.** The raw data are $N = 1\thinspace 268\thinspace 355$ ImageNet photos $u_i$ with classes $y_i \in \lbrace 1, \dots, C \rbrace$, $C = 1000$; as in the paper, this is 99% of the official training set. Each photo $u_i$ is turned into an input $x_i$ in two steps. Both run on CPUs.
 
-First, a random transform $\tau_i$: an Inception crop (a random rectangle with 5% to 100% of the area and aspect ratio in $[0.75, 1.33]$, resized to $224 \times 224$ pixels), a horizontal flip with probability $1/2$, and RandAugment (two operations drawn from a fixed list of 14, at magnitude 10 of 10; the paper's code draws from a slightly different list of 16). The result is an RGB image with values in $\lbrace 0, \dots, 255 \rbrace$.
+First, a random transform $\tau_i$: an Inception crop (a random rectangle with 5% to 100% of the area and aspect ratio in $[3/4, 4/3]$ (The papers code used the rounded ratio $[0.75, 1.33]$), resized to $224 \times 224$ pixels), a horizontal flip with probability $1/2$, and RandAugment (two operations drawn from a fixed list of 14, at magnitude 10 of 10; the paper's code draws from a slightly different list of 16). The result is an RGB image with values in $\lbrace 0, \dots, 255 \rbrace$.
 
-Second, a fixed map $\rho$: cut the image into $14 \times 14$ patches of $16 \times 16$ pixels; write each patch as one row of $3 \cdot 16 \cdot 16 = 768$ values (channel by channel, each channel row by row); rescale each value $v$ to $v/127.5 - 1 \in [-1, 1]$; append 28 zero rows. This gives a matrix with one row per token: $n = 196$ real tokens and 28 padding tokens, $M = 224$ rows in total. The padding makes $M$ a multiple of 32.
+Second, a fixed map $\mathrm{patch}$: cut the image into $14 \times 14$ patches of $16 \times 16$ pixels; write each patch as one row of $3 \cdot 16 \cdot 16 = 768$ values (channel by channel, each channel row by row). No value changes; the values are only put in another order. The result is the input $x_i$: a matrix with $n = 196$ rows, one per patch, and 768 columns. Its values are still whole numbers from 0 to 255.
 $$
 \begin{aligned}
-x_i &= \rho\big( \tau_i(u_i) \big) \in \mathbb{R}^{M \times 768}, \qquad S = \lbrace (x_i, y_i) : i = 1, \dots, N \rbrace && \text{rho}
+x_i &= \mathrm{patch}\big( \tau_i(u_i) \big) \in \lbrace 0, \dots, 255 \rbrace^{n \times 768}, \qquad S = \lbrace (x_i, y_i) : i = 1, \dots, N \rbrace
 \end{aligned} \tag{1}
 $$
 The transforms $\tau_i$ are drawn anew in every epoch, so each epoch has a new training set $S$; the formulas below hold for one epoch.
@@ -19,6 +19,8 @@ The transforms $\tau_i$ are drawn anew in every epoch, so each epoch has a new t
 **Batches.** The recipe fixes the batch size: $G = 1024$ images per parameter update. An epoch splits $S$ at random into $E = \lfloor N/G \rfloor = 1238$ batches $S_1, \dots, S_E$; the remaining 643 images are skipped.
 
 A batch is not computed at once. It is cut into micro-batches of $B$ images, and one chip computes one micro-batch at a time (one micro-step). With $R$ chips and $A$ micro-batches per chip, $G = A \cdot R \cdot B$. So $B$ is not the batch size of the recipe. For now, $B = 128$ is fixed, so $A \cdot R = 8$: training can run on $R = 8$, $4$, $2$ or $1$ chips, with $A = 1$, $2$, $4$ or $8$ micro-steps. Other values of $B$ may be tried later.
+
+**Upload.** The step upload sends the inputs $x_i$ of one micro-batch to the chips. It changes no value. Everything before this step runs on CPUs, and everything after it runs on the chips. The data cross at this point for two reasons. Up to here the work is done photo by photo, which CPUs do well, and every value fits in one byte, so $x_i$ is the smallest form to send. From here on, the same arithmetic with real numbers is done on all values of a micro-batch, which the chips do well.
 
 **Mixup.** The model does not see $x_i$ itself. Each input is blended with a partner $\pi(i)$, the previous image of its micro-batch (the first takes the last), with a weight $\lambda$:
 $$
@@ -44,13 +46,13 @@ Each batch $S_k$ gives one parameter update.
 
 ## 2. The model $h$
 
-The model maps one mixed input $\tilde x \in \mathbb{R}^{M \times 768}$ to its logits $\hat y \in \mathbb{R}^C$; this section drops the image index $i$. The model keeps one row per token: a matrix $Z \in \mathbb{R}^{M \times D}$ of width $D = 384$. The MLP has the width $F = 4D = 1536$, and the attention has $H = 6$ heads of width $d = D/H = 64$.
+The model maps one mixed input $\tilde x \in \mathbb{R}^{n \times 768}$ to its logits $\hat y \in \mathbb{R}^C$; this section drops the image index $i$. Its first step is a fixed map $\rho$: rescale each value $v$ of $\tilde x$ to $v/127.5 - 1 \in [-1, 1]$; append 28 zero rows. This gives a matrix with one row per token: the $n$ real tokens and 28 padding tokens, $M = 224$ rows in total. The padding makes $M$ a multiple of 32. The mix (2) and $\rho$ are computed in 32 bits; only the result of $\rho$ is rounded to 16 bits. The model keeps one row per token: a matrix $Z \in \mathbb{R}^{M \times D}$ of width $D = 384$. The MLP has the width $F = 4D = 1536$, and the attention has $H = 6$ heads of width $d = D/H = 64$.
 
 ### 2.1 The chain
 The names at the right are the steps; Section 2.2 defines each of them. The embedding is a linear layer plus a fixed position table $T\in \mathbb{R}^{M \times D}$:
 $$
 \begin{aligned}
-Z_0 &= \tilde x \thinspace W_{\mathrm{emb}} + b_{\mathrm{emb}} + T && \text{embed, pos}
+Z_0 &= \rho(\tilde x) \thinspace W_{\mathrm{emb}} + b_{\mathrm{emb}} + T && \text{rho, embed, pos}
 \end{aligned} \tag{5}
 $$
 The table $T$ tells the model where each patch is. For the patch in row $a_1$ and column $a_2$ of the $14 \times 14$ grid ($a_1, a_2 = 0, \dots, 13$), which is token $14a_1 + a_2 + 1$, the row of $T$ has four parts of 96 values each: $\sin(a_2\omega_q)$, $\cos(a_2\omega_q)$, $\sin(a_1\omega_q)$, $\cos(a_1\omega_q)$, with the frequencies $\omega_q = 10000^{-q/95}$, $q = 0, \dots, 95$. The padding rows of $T$ are zero. $T$ is not trained.
@@ -169,7 +171,7 @@ $$
 
 Evaluation uses two sets of photos that the training never sees: minival, the other 1% of the official training set ($12\thinspace 812$ photos), and val, the official validation set ($50\thinspace 000$ photos).
 
-Each photo $u$ gets a fixed transform $\tau_0$ in place of the random $\tau_i$: resize the photo so that its shorter side has 256 pixels, then cut out the central $224 \times 224$ pixels. The map $\rho$ is the one of Section 1, and there is no mixup: the model sees $x = \rho(\tau_0(u))$.
+Each photo $u$ gets a fixed transform $\tau_0$ in place of the random $\tau_i$: resize the photo so that its shorter side has 256 pixels, then cut out the central $224 \times 224$ pixels. The map $\mathrm{patch}$ is the one of Section 1, and there is no mixup: the model sees $x = \mathrm{patch}(\tau_0(u))$.
 
 The model predicts the class with the largest logit. The accuracy on a set $S'$ of pairs $(x, y)$ is the share of correct predictions, with $\hat y = h(x)$:
 $$

@@ -1,5 +1,5 @@
-"""The steps of the model: Section 2.2 of math_draft.md. One function per kind of step, with the ttml calls of the
-old model. ttml also runs the backward pass of these calls: the second half of each equation.
+"""The steps of the model: Section 2 of math_draft.md. One function per kind of step, with the ttml calls of the
+old model. ttml also runs the backward pass of these calls: the second half of each equation in Section 2.2.
 """
 
 import functools
@@ -11,7 +11,14 @@ from ttml.models.vit import autograd_ops
 
 import chips
 from plan import step
-from theta import D, H, M, n
+from theta import D, H, M, P, n
+
+
+@step
+def rho(X):  # the first step of the model (Section 2, first paragraph): in 32 bits, then rounded once to 16 bits
+    x = ttnn.add(ttnn.multiply(X.get_value(NATIVE), scale()), shift())  # v / 127.5 - 1
+    x = ttnn.pad(x, [(0, 0), (0, 0), (0, M - n), (0, 0)], 0.0)  # the 28 zero rows
+    return ttml.autograd.Tensor(ttnn.typecast(x, ttnn.DataType.BFLOAT16), False)  # no gradient flows into the data
 
 
 @step
@@ -49,6 +56,21 @@ def add(X, X2):  # (14)
 @step
 def pool(X):  # (15)
     return autograd_ops.mean_tokens(X, pool_weights())
+
+
+NATIVE = ttml.autograd.PreferredPrecision.NATIVE  # the value as it is stored, not its 16-bit copy
+
+
+@functools.cache
+def scale():
+    """For rho: 1 / 127.5 for every value."""
+    return chips.constant(np.full((1, 1, 1, P), 1 / 127.5), ttnn.DataType.FLOAT32).get_value(NATIVE)
+
+
+@functools.cache
+def shift():
+    """For rho: -1 for every value of the n rows."""
+    return chips.constant(np.full((1, 1, n, P), -1.0), ttnn.DataType.FLOAT32).get_value(NATIVE)
 
 
 @functools.cache

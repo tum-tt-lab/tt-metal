@@ -1,12 +1,11 @@
 """The data: Section 1 of math_draft.md, and the evaluation sets of Section 4.
 
-The first half of the file runs on the host: the photos, the transform tau, the batches and lambda. It uses the
-loader of the old code (../data.py, ../imagenet.py). Create the sets before the chips are opened: the loader starts
-worker processes, and that fails once the chips are open.
-The second half is the steps that run on the chips: rho (1), mixup (2) and loss (3).
+The first half of the file is the part on CPUs. It is fixed, not a step of the plan: the photos, the transform tau and
+the map patch of (1) come from the loader of the old code (../data.py, ../imagenet.py), made on this node or on CPU
+nodes (../remote_loader.py). The batches and lambda are made here.
+The second half is the steps that run on the chips: upload, mixup (2) and loss (3).
 """
 
-import functools
 import sys
 import time
 from pathlib import Path
@@ -14,15 +13,13 @@ from pathlib import Path
 import numpy as np
 import ttml
 import ttnn
-from torchvision.transforms import InterpolationMode, RandomResizedCrop
 
 import chips
 from plan import step
-from theta import M, P, n
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))  # examples/vit: the old loader
 import data  # noqa: E402
-import imagenet  # noqa: E402
+import remote_loader  # noqa: E402
 
 G = 1024  # images per update
 B = 128  # images per chip in one micro-step
@@ -31,36 +28,39 @@ E = 1238  # batches per epoch, floor(N / G)
 waited = 0.0  # seconds the training loop has waited for images so far
 
 
-# --------------------------------------------------------------------------------------------- on the host
-def training_set(R, workers, seed):
-    """S of Section 1, in micro-batches of R x B images: the photos with a new random transform tau in every epoch."""
-    photos = imagenet.ImageNet("train")
-    photos.train_transform.transforms[0] = RandomResizedCrop(  # tau: the crop with the aspect ratio of the page
-        224, scale=(0.05, 1.0), ratio=(0.75, 1.33), interpolation=InterpolationMode.BILINEAR
-    )
-    return data.Loader(photos, R * B, patches, workers=workers, seed=seed, augment=True)
+# --------------------------------------------------------------------------------------------- on CPUs
+def loaders(R, workers, seed, servers, folder):
+    """S of Section 1 ("train") and the sets of Section 4 ("minival", "val"), in micro-batches of R x B images,
+    as the inputs x of (1) with their classes y.
+    servers = 0: `workers` processes on this node make them. servers > 0: that many loader servers on CPU nodes make
+    them and send them here; they meet this process through files in `folder`. Both ways give the same batches.
+    Call this before the chips are opened: the loader starts worker processes, and that fails once the chips are open.
+    """
+    spec = {
+        "dataset": "imagenet", "data_dir": None, "batch_size": R * B, "seed": seed, "read_threads": 16,
+        "layout": {"patch_size": 16, "first_patch_row": 0},  # patch of (1): 14 x 14 patches as rows
+        "loader_float": False, "bf16": False,  # the values stay uint8; the chips do the rest
+        "splits": {"train": {"augment": True, "mixup": 0.0},  # tau, new in every epoch; lambda is drawn in batches()
+                   "minival": {"augment": False, "mixup": 0.0}, "val": {"augment": False, "mixup": 0.0}},  # tau_0
+    }  # fmt: skip
+    if servers > 0:
+        return remote_loader.connect(folder, servers, spec)
+    return data.make_loaders(spec, workers, workers)
 
 
-def evaluation_sets(R, workers):
-    """minival and val of Section 4, with the fixed transform tau_0."""
-    return {name: data.Loader(imagenet.ImageNet(name), R * B, patches, workers=workers) for name in ("minival", "val")}
-
-
-def patches(images):
-    """The first half of rho (1): 14 x 14 patches of 16 x 16 pixels, each as one row of 768 values
-    (channel by channel, each channel row by row). The values stay uint8; the chips do the rest."""
-    b = len(images)
-    return images.reshape(b, 3, 14, 16, 14, 16).transpose(0, 2, 4, 1, 3, 5).reshape(b, 1, n, P)
+def sizes():
+    """The number of images in S ("train") and in the evaluation sets."""
+    return {name: len(data.DATASETS["imagenet"](name)) for name in ("train", "minival", "val")}
 
 
 def batches(S, epoch, A, seed):
     """The batches S_1, ..., S_E of an epoch. Each one is (lam, micro_batches): one lambda of (2) and A micro-batches
-    (u, y) of R x B images each. The images that do not fill a batch are skipped."""
+    (x, y) of R x B images each. The images that do not fill a batch are skipped."""
     global waited
     stream = S.epoch(epoch)
     for k in range(1, E + 1):
-        lam_0 = np.random.default_rng([seed, epoch, k]).beta(0.2, 0.2)
-        lam = max(lam_0, 1 - lam_0)  # (2)
+        lam_0 = np.random.default_rng([seed, epoch, k, 1]).beta(0.2, 0.2)  # the 1: not the stream of the transforms
+        lam = float(max(lam_0, 1 - lam_0))  # (2)
         start = time.time()
         micro_batches = [(b.inputs, b.labels) for b in (next(stream) for _ in range(A))]
         waited += time.time() - start
@@ -69,15 +69,12 @@ def batches(S, epoch, A, seed):
 
 # --------------------------------------------------------------------------------------------- on the chips
 @step
-def rho(u):  # (1), the second half
-    x = chips.upload(u)
-    x = ttnn.add(ttnn.multiply(x, scale()), shift())  # v / 127.5 - 1
-    x = ttnn.pad(x, [(0, 0), (0, 0), (0, M - n), (0, 0)], 0.0)  # the 28 zero rows
-    return ttml.autograd.Tensor(ttnn.typecast(x, ttnn.DataType.BFLOAT16), False)  # no gradient flows into the data
+def upload(x):  # Section 1, "Upload": the inputs x of (1) onto the chips, uint8 on the way and 32 bits there
+    return ttml.autograd.Tensor(chips.upload(x), False)  # no gradient flows into the data
 
 
 @step
-def mixup(X, lam):  # (2): the partner is the previous image on the same chip, the first takes the last
+def mixup(X, lam):  # (2), in 32 bits. The partner is the previous image on the same chip, the first takes the last
     if lam == 1.0:
         return X
     x = X.get_value(NATIVE)
@@ -99,13 +96,3 @@ def loss(y_hat, y, lam):  # (3), as the mean over the micro-batch; the backward 
 
 
 NATIVE = ttml.autograd.PreferredPrecision.NATIVE  # the value as it is stored, not its 16-bit copy
-
-
-@functools.cache
-def scale():
-    return chips.constant(np.full((1, 1, 1, P), 1 / 127.5), ttnn.DataType.FLOAT32).get_value(NATIVE)
-
-
-@functools.cache
-def shift():
-    return chips.constant(np.full((1, 1, n, P), -1.0), ttnn.DataType.FLOAT32).get_value(NATIVE)

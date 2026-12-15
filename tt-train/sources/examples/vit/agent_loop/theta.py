@@ -53,8 +53,9 @@ def xavier(rng, rows, columns):
     return rng.uniform(-xi, xi, (rows, columns))
 
 
-def start(rng):
+def start(seed):
     """theta_0 as {name: array}, in the layout of the page."""
+    rng = np.random.default_rng(seed)
     a = {name: np.zeros(shape) for name, shape in shapes().items()}  # W_cls = 0, all biases 0, all beta 0
     a["embed.W"] = truncated_normal(rng, (P, D), 1 / P)
     a["pre.W"] = truncated_normal(rng, (D, D), 1 / D)
@@ -84,29 +85,48 @@ def position_table():
 
 
 # ------------------------------------------------------------------------------------------- theta on the chips
-CHIP_FIELD = {"W": "weight", "b": "bias", "gamma": "gamma", "beta": "beta"}  # the last part of a name in ttml
-
-
 def to_chips(arrays):
-    """theta on the chips from {name: array}: theta.embed, theta.blocks[l].fc1, ... are Bundles of ttml tensors,
-    theta.T is the position table, and theta.params is the same tensors as one map for ttml (clipping, AdamW,
-    checkpoints)."""
-    tensors, params = {}, ttml.NamedParameters()
-    for name, array in arrays.items():
-        *path, field = name.split(".")
-        array = array.T if field == "W" else array.reshape(1, -1)
-        t = chips.constant(array.reshape(1, 1, *array.shape), ttnn.DataType.FLOAT32)
-        t.set_requires_grad(True)
-        tensors[name] = params["/".join(path + [CHIP_FIELD[field]])] = t
-    ttml.core.store_trainable_parameters_as(params, ttnn.DataType.FLOAT32)  # the stored values stay in 32 bits
-
-    def bundle(name, *fields):
-        return Bundle(name, **{f: tensors[f"{name}.{f}"] for f in fields})
-
-    blocks = [SimpleNamespace(ln1=bundle(f"blocks.{l}.ln1", "gamma", "beta"), qkv=bundle(f"blocks.{l}.qkv", "W", "b"),
-                              out=bundle(f"blocks.{l}.out", "W", "b"), ln2=bundle(f"blocks.{l}.ln2", "gamma", "beta"),
-                              fc1=bundle(f"blocks.{l}.fc1", "W", "b"), fc2=bundle(f"blocks.{l}.fc2", "W", "b"))
+    """theta on the chips from {name: array}. The same tensors can be reached in two ways:
+    - as the model uses them: theta.embed, theta.blocks[3].fc1, ... are Bundles, so theta.blocks[3].fc1.W is a tensor;
+    - as ttml uses them: theta.params, one map for clipping, AdamW and checkpoints.
+    theta.T is the position table of (5). It is not trained, so it is not in theta.params."""
+    tensors = {name: to_chip(name, array) for name, array in arrays.items()}
+    b = bundles(tensors)
+    blocks = [SimpleNamespace(**{step: b[f"blocks.{l}.{step}"] for step in ("ln1", "qkv", "out", "ln2", "fc1", "fc2")})
               for l in range(L)]  # fmt: skip
     T = chips.constant(position_table().reshape(1, 1, M, D), ttnn.DataType.BFLOAT16).get_value()
-    return SimpleNamespace(embed=bundle("embed", "W", "b"), T=T, blocks=blocks, ln=bundle("ln", "gamma", "beta"),
-                           pre=bundle("pre", "W", "b"), cls=bundle("cls", "W", "b"), params=params)  # fmt: skip
+    return SimpleNamespace(embed=b["embed"], T=T, blocks=blocks, ln=b["ln"], pre=b["pre"], cls=b["cls"],
+                           params=for_ttml(tensors))  # fmt: skip
+
+
+def to_chip(name, array):
+    """One array of the page as a ttml tensor that is trained. ttml wants four axes and W transposed: W becomes
+    (1, 1, columns, rows), every other array (1, 1, 1, length). The values are stored in 32 bits; ttml runs the
+    forward and the backward pass on a 16-bit copy of them."""
+    array = array.T if name.endswith(".W") else array.reshape(1, -1)
+    t = chips.constant(array.reshape(1, 1, *array.shape), ttnn.DataType.FLOAT32)
+    t.set_requires_grad(True)
+    return t
+
+
+def bundles(tensors):
+    """{"blocks.3.fc1.W": t1, "blocks.3.fc1.b": t2, ...} -> {"blocks.3.fc1": Bundle(W=t1, b=t2), ...}"""
+    fields = {}
+    for name, t in tensors.items():
+        step, field = name.rsplit(".", 1)
+        fields.setdefault(step, {})[field] = t
+    return {step: Bundle(step, **f) for step, f in fields.items()}
+
+
+TTML_FIELD = {"W": "weight", "b": "bias", "gamma": "gamma", "beta": "beta"}
+
+
+def for_ttml(tensors):
+    """The same tensors under ttml's names: "blocks.3.fc1.W" -> "blocks/3/fc1/weight". AdamW finds the parameters
+    without weight decay by the last part of this name: bias, gamma, beta (update.py)."""
+    params = ttml.NamedParameters()
+    for name, t in tensors.items():
+        *step, field = name.split(".")
+        params["/".join(step + [TTML_FIELD[field]])] = t
+    ttml.core.store_trainable_parameters_as(params, ttnn.DataType.FLOAT32)  # the stored values stay in 32 bits
+    return params
