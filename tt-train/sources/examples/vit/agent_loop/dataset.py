@@ -88,10 +88,10 @@ def mixup(X, lam):  # (2), in 32 bits. The partner is the previous image on the 
 @step
 def loss(y_hat, y, lam):  # (3), as the mean over the micro-batch; the backward pass starts with (8)
     mean = ttml.ops.ReduceType.MEAN
-    own = ttml.ops.loss.cross_entropy_loss(y_hat, chips.labels(y), mean)
+    own = ttml.ops.loss.cross_entropy_loss(y_hat, chips.classes(y), mean)
     if lam == 1.0:
         return own
-    partner = ttml.ops.loss.cross_entropy_loss(y_hat, chips.labels(chips.partners(y)), mean)
+    partner = ttml.ops.loss.cross_entropy_loss(y_hat, chips.classes(chips.partners(y)), mean)
     return own * lam + partner * (1.0 - lam)
 
 

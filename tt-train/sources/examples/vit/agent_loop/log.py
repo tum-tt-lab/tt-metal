@@ -33,6 +33,7 @@ class Log:
                "train/grad_norm", "train/logit_absmax", "train/tanh_saturated",
                "minival/loss", "minival/prec@1", "val/loss", "val/prec@1"]  # fmt: skip
     TANH_SATURATED = 0.99
+    KEEP = {"cls#0", "tanh#0"}  # the values that stay on the chips after a run, as in the baseline: logits, tanh
 
     # The model of the page under the setting names of the baseline, for wandb.
     MODEL = {"image_size": 224, "patch_size": 16, "in_channels": 3, "num_classes": C, "embedding_dim": D,
@@ -59,6 +60,7 @@ class Log:
         )  # fmt: skip
         self.logger.summary(n_params=n_params, total_steps=total)
         self.every, self.t, self.theta = args.log_every, None, theta
+        plan.keep = set(self.KEEP)
         self.diag, self.diag_every = None, args.diag_every
         if args.diag_every > 0:
             self.diag = Diagnostics(args.metrics.with_name(f"diag-{args.metrics.name}") if args.metrics
@@ -73,14 +75,19 @@ class Log:
             self.diag.file.close()
 
     def before(self, t):
-        """Before update t. On an update with diagnostics, they look at the gradient g_t before the clipping."""
+        """Before update t. On an update with diagnostics, they look at the gradient g_t before the clipping, and
+        the block values of this update stay on the chips for them."""
         if self.diag is not None and t % self.diag_every == 0:
             inspect_gradient(self.diag.gradients)
+            plan.keep = self.KEEP | self.diag.KEEP
 
     def update(self, t, epoch, y, lam):
         """After update t. y and lam belong to its last micro-batch."""
         if self.diag is not None and t % self.diag_every == 0:
             self.diag.finish(t, self.theta)
+            plan.keep = set(self.KEEP)
+            for name in self.diag.KEEP:  # the block values are freed again
+                plan.values["objective"].pop(name, None)
         if self.t is not None and t % self.every:
             return
         row, last = {"train/lr": eta(t)}, plan.values["objective"]
@@ -126,6 +133,8 @@ class Diagnostics:
     32-bit values), and for each block block<l>/resid_absmax (the largest |value| of Z_l), block<l>/attn_logit_absmax
     and .../attn_logit_absmax_h<h> (the largest |q k^T| / sqrt(D/H), per head). The block values are from the real
     rows of the last micro-batch, on all chips. A value is left out if a change has fused its step with another."""
+
+    KEEP = {f"{step}#{l}" for step in ("qkv", "add2") for l in range(L)}  # the block values that finish() reads
 
     def __init__(self, path):
         self.file = path.open("a")

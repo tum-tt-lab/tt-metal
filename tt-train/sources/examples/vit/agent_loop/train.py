@@ -1,9 +1,11 @@
 """Training of ViT-S/16 on ImageNet as math_draft.md describes it. This file is the loop; each line of it names
 the section or the equation that it runs.
 
-    python train.py                                       1 chip, 8 micro-steps per update
+    python train.py                                       1 chip, 8 micro-steps per update, the current baseline
     python train.py --chips 8 --checkpoint RUN/theta.bin  8 chips, saved after every epoch and continued from there
-    python train.py --updates 20 --changes changes/001_fc1_gelu.py
+    python train.py --updates 20 --changes changes/001_fc1_gelu.py     a trial: this change on top of the baseline
+
+The current baseline is the steps of the page with the accepted change files (changes/accepted.txt).
 """
 
 import argparse
@@ -15,7 +17,7 @@ from ttml.common.utils import set_seed
 
 import chips
 import plan
-from dataset import B, E, G, batches, loaders, loss, mixup, sizes, upload
+from dataset import B, E, G, batches, loaders, loss, mixup, upload
 from evaluate import evaluate
 from log import Log
 from model import h
@@ -45,7 +47,6 @@ def main():
     sets = loaders(R, args.workers, args.seed, args.loader_servers, args.loader_dir)  # on CPUs, fixed
     S, S_eval = sets.pop("train"), sets  # S of (1): the inputs x with their classes y. Section 4: minival, val
     # TODO: Make the job script that also starts the cpu node
-    print("imagenet: " + ", ".join(f"{name} {N}" for name, N in sizes().items()), flush=True)
     chips.open_chips(R)
     try:
         theta = to_chips(start(args.seed))  # Section 3, "Start"
@@ -76,7 +77,7 @@ def main():
 def options():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--chips", type=int, default=1, choices=[1, 2, 4, 8], help="R")
-    p.add_argument("--changes", type=Path, nargs="*", default=[], help="change files; none by default")
+    p.add_argument("--changes", type=Path, nargs="*", default=[], help="the change files of a trial")
     p.add_argument("--updates", type=int, default=0, help="stop after this many updates (for tests)")
     p.add_argument(
         "--checkpoint",

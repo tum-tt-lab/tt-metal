@@ -4,7 +4,6 @@ import numpy as np
 from ttml.common.utils import no_grad
 
 import chips
-import plan
 from dataset import upload
 from model import h
 from plan import planned
@@ -46,5 +45,4 @@ def evaluate(S_eval, theta, max_batches=0):
             correct += accuracy(y_hat, y) * len(y)
             loss_sum += cross_entropy(y_hat, y) * len(y)
             total += len(y)
-    plan.values.pop("predict", None)  # do not keep the values of the last batch on the chips during the training
     return correct / total, loss_sum / total

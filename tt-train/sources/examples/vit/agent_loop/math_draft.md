@@ -49,7 +49,7 @@ Each batch $S_k$ gives one parameter update.
 The model maps one mixed input $\tilde x \in \mathbb{R}^{n \times 768}$ to its logits $\hat y \in \mathbb{R}^C$; this section drops the image index $i$. Its first step is a fixed map $\rho$: rescale each value $v$ of $\tilde x$ to $v/127.5 - 1 \in [-1, 1]$; append 28 zero rows. This gives a matrix with one row per token: the $n$ real tokens and 28 padding tokens, $M = 224$ rows in total. The padding makes $M$ a multiple of 32. The mix (2) and $\rho$ are computed in 32 bits; only the result of $\rho$ is rounded to 16 bits. The model keeps one row per token: a matrix $Z \in \mathbb{R}^{M \times D}$ of width $D = 384$. The MLP has the width $F = 4D = 1536$, and the attention has $H = 6$ heads of width $d = D/H = 64$.
 
 ### 2.1 The chain
-The names at the right are the steps; Section 2.2 defines each of them. The embedding is a linear layer plus a fixed position table $T\in \mathbb{R}^{M \times D}$:
+The names at the right are the steps; Section 2.2 defines each of them in more detail if needed. The embedding is a linear layer plus a fixed position table $T\in \mathbb{R}^{M \times D}$:
 $$
 \begin{aligned}
 Z_0 &= \rho(\tilde x) \thinspace W_{\mathrm{emb}} + b_{\mathrm{emb}} + T && \text{rho, embed, pos}

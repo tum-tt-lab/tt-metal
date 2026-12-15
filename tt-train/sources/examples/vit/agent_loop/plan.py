@@ -15,6 +15,7 @@ claims becomes one entry, and every other step an entry of its own (part 2). The
 (part 3). The code of the page does not change when a change file is added.
 """
 
+import collections
 import functools
 import inspect
 import runpy
@@ -28,12 +29,14 @@ from ttml.common.profiler_utils import profiler_marker, profiler_marker_end, pro
 
 from theta import Bundle
 
+ACCEPTED = Path(__file__).parent / "changes" / "accepted.txt"  # the accepted change files, the oldest first
 BASELINE = {}  # kind of step -> its baseline function; filled by @step
 PLANNED = []  # the planned functions; filled by @planned
 CLAIMS = []  # (step names, change class, file name); filled by use_changes
 PLANS = {}  # the plans made so far
 ZONES = False  # True: a profiler zone around every entry, named by its label (the times of the map)
-values = {}  # the values of the last run of each planned function by name: values["objective"]["cls#0"] is the logits
+keep = set()  # the names of the values that stay in `values` after a run; the log sets them
+values = {}  # the kept values of the last run of each planned function: values["objective"]["cls#0"] is the logits
 
 
 # ----------------------------------------------------------------------------------------- 1. list the steps
@@ -99,18 +102,30 @@ def replaces(*runs):
     return mark
 
 
-def use_changes(paths, theta):
-    """Reads the change files. A later file wins where two files claim the same step."""
-    for path in paths:
+def use_changes(trial, theta):
+    """Reads the accepted change files and after them the files of the trial, the oldest first. Then prints for
+    every step which file runs it.
+
+    The newest file goes first: it gets every place where its steps follow each other. An older file gets a place
+    only if all steps of this place are still free. A step that no file gets runs its function of the page."""
+    for path in accepted() + list(trial):
         for change in runpy.run_path(str(path)).values():
             for run in getattr(change, "claims", ()) if isinstance(change, type) else ():  # the marked classes
                 CLAIMS.append((run, change, f"{Path(path).name}:{change.__name__}"))
     PLANS.clear()
-    names = [[s.name for s in list_steps(fn, theta)[0]] for fn in PLANNED]
+    listed = {fn.__name__: list_steps(fn, theta) for fn in PLANNED}
+    names = [[s.name for s in steps] for steps, _ in listed.values()]
     for run, _, origin in CLAIMS:
         if not any(places(run, ns) for ns in names):
             known = sorted({name for ns in names for name in ns})
             raise ValueError(f'{origin}: "{" ".join(run)}" is nowhere a run of neighbouring steps. Steps: {known}')
+    print_plans({name: make_plan(steps, output) for name, (steps, output) in listed.items()})
+
+
+def accepted():
+    """The files of changes/accepted.txt: one name per line. A line that starts with # is a comment."""
+    lines = [line.strip() for line in ACCEPTED.read_text().splitlines()]
+    return [ACCEPTED.parent / line for line in lines if line and not line.startswith("#")]
 
 
 def places(run, names):
@@ -162,6 +177,28 @@ def label(steps):
     return "+".join(s.name for s in steps) + "#" + steps[0].out.name.split("#")[1]
 
 
+def print_plans(plans):
+    """What runs: for every planned function one line per entry of its plan, in the order of the plan. A line has
+    the steps of the entry, how often it runs, and the file with the function or the class that runs it.
+    At the end the changes that run no step."""
+    width = max(len(e.label) for plan in plans.values() for e in plan)
+    for name, plan in plans.items():
+        print(f"plan of {name}")
+        runs = collections.Counter((e.label.split("#")[0], source(e)) for e in plan)
+        for (steps, file), times in runs.items():
+            print(f"  {steps:<{width}} {times:>3} x  {file}")
+    running = {e.origin for plan in plans.values() for e in plan}
+    idle = [origin for origin in dict.fromkeys(origin for _, _, origin in CLAIMS) if origin not in running]
+    if idle:
+        print("runs no step, because newer files have its steps: " + ", ".join(idle))
+    print(flush=True)
+
+
+def source(e):
+    """Where the code of an entry is: "steps.py:linear" for a function of the page, or the change file and class."""
+    return f"{Path(inspect.getfile(e.run)).name}:{e.run.__name__}" if e.origin == "baseline" else e.origin
+
+
 # ----------------------------------------------------------------------------------------- 3. run the plan
 def planned(fn):
     @functools.wraps(fn)
@@ -172,10 +209,11 @@ def planned(fn):
             steps, output = list_steps(fn, given.get("theta"))
             PLANS[key] = make_plan(steps, output), output, given.get("theta")  # theta is kept: its id stays its own
         plan, output, _ = PLANS[key]
-        mine = values[fn.__name__] = dict(given)  # kept until fn runs again, for the log
+        mine = dict(given)
         for e in plan:
             outs = run_entry(e, [mine[a.name] if isinstance(a, Value) else a for a in e.args])
             mine.update(zip([v.name for v in e.outs], outs))
+        values[fn.__name__] = {name: mine[name] for name in keep & mine.keys()}  # all others are freed
         return mine[output.name]
 
     PLANNED.append(fn)

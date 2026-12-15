@@ -1,0 +1,2 @@
+# The current baseline: the accepted change files of this folder, one name per line, the oldest first.
+# train.py uses them in every run. The files of --changes come after them, as the newest.

@@ -48,7 +48,44 @@ We have the math, the code is build on in math_draft.md
 
 An agent picks one target from the map, makes one small change, and sends it up the ladder.
 
+**Steps.** The code is written as the steps of `math_draft.md`. Every equation with a name at its right is one step, and the code calls it by this name, for example `linear("fc1", X, p.fc1)`. `@step` over a function marks it as the original code of a step. A function with `@planned` over it (the objective, the update, the evaluation) is built from steps. At its first call the steps are not computed, only listed in their order. This list becomes the plan, and from then on every call runs the plan entry by entry with the real tensors.
+
+**Changes.** An agent does not edit this code. Its change is one new file in `changes/` with one class. `@replaces("fc1 gelu")` over the class claims these steps: at every place of the plan where they follow each other, they become one entry that runs the class. So a change can replace one step or fuse several neighbouring steps.
+
+The class has a `forward` and a `backward`. `forward` gets what the claimed steps take from outside and returns their result. `backward` gets the gradient of this result and returns one gradient for each argument of `forward`. ttml records the class like one of its own operations, so it calls `backward` at the right time with the right gradient. A step that no gradient flows through, such as upload or adamw, needs only a `forward`.
+
+Example: the MLP of a block starts with two steps, (9) and then (12).
+
+```python
+U = gelu("gelu", linear("fc1", X, p.fc1))
+```
+
+`changes/001_fc1_gelu.py` computes both in one operation:
+
+```python
+@replaces("fc1 gelu")
+class Fc1Gelu:
+    def forward(ctx, X, p):   # from outside: X and the parameters p of fc1
+        ...                   # returns U
+    def backward(ctx, dU):    # the gradient of U
+        ...                   # returns the gradients of X and of p
+```
+
+**The baseline.** `changes/accepted.txt` lists the accepted change files, the oldest first. The steps of the page together with these files are the current baseline: every run uses them, and the map is made from them. A trial is a run with one more file as the newest: `python train.py --changes changes/001_fc1_gelu.py`. If the trial passes the ladder, its name is added to the list. No other file is edited.
+
+If two files claim the same step, the newest file goes first. An older file gets a place only if all its steps are still free there. A step that no file gets runs its original code. Every run prints the result at its start, here for the 12 blocks:
+
+```
+  ln2        12 x  steps.py:layernorm
+  fc1+gelu   12 x  001_fc1_gelu.py:Fc1Gelu
+  fc2        12 x  steps.py:linear
+```
+
+**Why one Python file.** A change computes with ttnn calls and tt-lang kernels, so everything it needs is in its file. An edit of the C++ below would need a rebuild of tt-metal, could not be switched on and off per run, and two agents could not work at the same time.
+
 ## The ladder
+
+This is just a suggestion. The real ladder still has to be made through what works and what doesn't.
 
 | Stage | Chips | Test |
 |---|---|---|
@@ -64,31 +101,5 @@ Every agent first works on one chip, so that more ideas can run in parallel. Sev
 
 The user decides, designs the tests and reviews. Agents do not change the tests.
 
-## Build order
-
-- [ ] the map generator
-- [ ] the ladder scripts and the control
-- [ ] the instructions for the agents
-- [ ] start the loop
 
 ## Next Steps for me
-
-
-
-# Implementation
-A short summery to get to know the organisation of this implementation:
-
-1. @step over a function stores it in a table as the baseline,
-    and gives its name to a new function that only writes "this step, with these arguments" into a list.
-
-2. @planned over a function runs it once with placeholders to get this list, turns the list into a plan,
-  and from then on every call runs the plan entry by entry with the real tensors.
-
-3. @replaces("fc1 gelu") over a class marks it as a change; when the plan is made,
-    every place where these steps follow each other becomes one entry that calls the class,
-    with the inputs of these steps from outside as arguments.
-
-4. A baseline step goes backward by itself, because its ttml operation holds both directions;
-    a change computes with ttnn and so brings its own backward, which the adapter Change registers with ttml.
-
-**How a change gets in.** An agent's change is one new file in `changes/`, and the run gets the list of change files: `python train.py --changes changes/001_fc1_gelu.py ...`. `plan.use_changes` reads the files and checks every claim; no other file is edited. An accepted change is a file that stays in the list, a rejected one is left out. This only works while a change stays inside its own file, so tt-lang is the lowest level an agent may go to. With ttnn calls and tt-lang kernels, everything a change needs is Python in its file: a tt-lang kernel is compiled at run time and belongs to this change only. An edit of the C++ below (a ttnn kernel, ttml) would need a rebuild of tt-metal, could not be switched on and off with `--changes`, would change every step that uses this code and not only the claimed one, and two agents could not work at the same time because they share one build.
