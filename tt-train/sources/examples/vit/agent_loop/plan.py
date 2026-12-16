@@ -288,16 +288,24 @@ def tensors(args):
     return out
 
 
+# A marker on a tensor fires twice: in the forward pass, and again when the gradient comes back through this tensor.
+# Where no gradient flows (upload, mixup, the update) it has no second time to fire, so a marker without a tensor is
+# enough. It is also needed there: ttml's marker on a tensor reads its 16-bit values (get_value()). The results of
+# upload and mixup are in 32 bits, so the marker would cast them to 16 bits, which the training never does.
 def zone_start(label, args):
     """Marks the start of the zone on every tensor that goes in. In the backward pass the same marks end the zone."""
-    if not tensors(args):
+    if not any(has_gradient(t) for t in tensors(args)):
         profiler_marker(None, f"[FWD] [START] {label}")
-    return [profiler_marker_start(a, label) if is_tensor(a)
+    return [profiler_marker_start(a, label) if has_gradient(a)
             else Bundle(a.name, **{f: profiler_marker_start(t, label) for f, t in a.items()}) if isinstance(a, Bundle)
             else a for a in args]  # fmt: skip
 
 
 def zone_end(label, outs):
-    if not any(is_tensor(o) for o in outs):
+    if not any(has_gradient(o) for o in outs):
         profiler_marker(None, f"[FWD] [END] {label}")
-    return tuple(profiler_marker_end(o, label) if is_tensor(o) else o for o in outs)
+    return tuple(profiler_marker_end(o, label) if has_gradient(o) else o for o in outs)
+
+
+def has_gradient(x):
+    return is_tensor(x) and x.get_requires_grad()
